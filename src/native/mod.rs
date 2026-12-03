@@ -566,6 +566,15 @@ fn run_deferred() {
                     with_host(|host| host.app.import_file(path));
                 }
             }
+            Deferred::ImportSyncFile => {
+                let picked = rfd::FileDialog::new()
+                    .set_title("Import Flax sync file")
+                    .add_filter("Flax Sync (*.flaxsync, *.json, *.gz)", &["flaxsync", "json", "gz"])
+                    .pick_file();
+                if let Some(path) = picked {
+                    with_host(|host| host.app.import_sync_file(path));
+                }
+            }
             Deferred::SaveFile { name, filter, ext, data } => {
                 let picked = rfd::FileDialog::new().set_file_name(&name).add_filter(filter, &[ext]).save_file();
                 if let Some(path) = picked {

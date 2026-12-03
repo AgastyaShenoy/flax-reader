@@ -173,10 +173,64 @@ pub struct TypographySettings {
     /// Only the text: no toolbar, running heads, page numbers or progress bar.
     #[serde(default)]
     pub focus_mode: bool,
+    /// Page number style in reader: "book", "chapter", or "both".
+    #[serde(default = "default_page_number_mode")]
+    pub page_number_mode: String,
+    /// Show reading speed (WPM) in the reader HUD and page footer.
+    #[serde(default)]
+    pub show_reading_speed: bool,
+    /// Show the running header (book/chapter title) at the top of the page.
+    #[serde(default = "default_true")]
+    pub show_running_header: bool,
+    /// Show the quiet status footer at the bottom of the page.
+    #[serde(default = "default_true")]
+    pub show_page_footer: bool,
+    #[serde(default = "default_true")]
+    pub show_footer_percent: bool,
+    #[serde(default)]
+    pub show_footer_time_left: bool,
+    #[serde(default)]
+    pub show_footer_clock: bool,
+    #[serde(default)]
+    pub show_footer_progress_line: bool,
+    /// Font weight (300 Light, 400 Regular, 500 Medium, 600 SemiBold).
+    #[serde(default = "default_font_weight")]
+    pub font_weight: u16,
+    /// Extra vertical top/bottom padding in dp.
+    #[serde(default)]
+    pub vertical_margin: f32,
+    /// Keep screen awake while reading.
+    #[serde(default)]
+    pub keep_screen_on: bool,
+    /// Tap zone preset: "standard", "right_hand", "left_hand", "swipe_only".
+    #[serde(default = "default_tap_zones")]
+    pub tap_zones: String,
+    /// Volume keys turn pages while reading.
+    #[serde(default)]
+    pub volume_key_turn: bool,
+    /// Reader brightness override (-1.0 follows system, 0.05..1.0 overrides).
+    #[serde(default = "default_reader_brightness")]
+    pub reader_brightness: f32,
 }
 
 fn default_tint_strength() -> f32 {
     0.18
+}
+
+fn default_page_number_mode() -> String {
+    "book".into()
+}
+
+fn default_font_weight() -> u16 {
+    400
+}
+
+fn default_tap_zones() -> String {
+    "standard".into()
+}
+
+fn default_reader_brightness() -> f32 {
+    -1.0
 }
 
 impl Default for TypographySettings {
@@ -186,7 +240,7 @@ impl Default for TypographySettings {
             font_size: 18.0,
             line_spacing_multiplier: 1.6,
             max_column_width: 780.0,
-            side_margin: 28.0,
+            side_margin: 22.0,
             paragraph_spacing: 14.0,
             indent_paragraphs: false,
             text_alignment: TextAlignment::Left,
@@ -208,6 +262,20 @@ impl Default for TypographySettings {
             tint: None,
             tint_strength: default_tint_strength(),
             focus_mode: false,
+            page_number_mode: default_page_number_mode(),
+            show_reading_speed: false,
+            show_running_header: true,
+            show_page_footer: true,
+            show_footer_percent: true,
+            show_footer_time_left: false,
+            show_footer_clock: false,
+            show_footer_progress_line: false,
+            font_weight: default_font_weight(),
+            vertical_margin: 0.0,
+            keep_screen_on: false,
+            tap_zones: default_tap_zones(),
+            volume_key_turn: false,
+            reader_brightness: default_reader_brightness(),
         }
     }
 }

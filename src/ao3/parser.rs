@@ -230,20 +230,86 @@ impl Ao3Parser {
         }
 
         // Series
-        let series_sel = Selector::parse("dd.series ul li, dd.series span.position").unwrap();
-        for el in document.select(&series_sel) {
-            let text = el.text().collect::<Vec<_>>().join(" ");
-            let re = Regex::new(r"Part\s+(\d+)\s+of\s+(.+)").unwrap();
-            if let Some(caps) = re.captures(&text) {
-                let part = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
-                let name = caps.get(2).map(|m| m.as_str().trim().to_string()).unwrap_or_default();
-                meta.series.push(SeriesInfo {
-                    id: None,
-                    name,
-                    part,
-                    previous_work_id: None,
-                    next_work_id: None,
+        let series_item_sel = Selector::parse("dd.series span.series, dd.series ul li").unwrap();
+        let series_pos_sel = Selector::parse("span.position").unwrap();
+        let series_link_sel = Selector::parse("a[href*='/series/']").unwrap();
+        let series_prev_sel = Selector::parse("span.previous a[href*='/works/'], a.previous[href*='/works/']").unwrap();
+        let series_next_sel = Selector::parse("span.next a[href*='/works/'], a.next[href*='/works/']").unwrap();
+        let part_re = Regex::new(r"Part\s+(\d+)\s+of\s+(?:the\s+)?(.+?)(?:\s+series)?$").unwrap();
+        let part_num_re = Regex::new(r"Part\s+(\d+)").unwrap();
+
+        let mut push_series = |el: scraper::ElementRef| {
+            let sid = el
+                .select(&series_link_sel)
+                .next()
+                .and_then(|a| a.value().attr("href"))
+                .and_then(|href| {
+                    href.split("/series/")
+                        .nth(1)
+                        .and_then(|s| s.split(['/', '?', '#']).next())
+                        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                        .map(str::to_string)
                 });
+            let pos_text = el
+                .select(&series_pos_sel)
+                .next()
+                .map(|p| Self::collapse_whitespace(&p.text().collect::<Vec<_>>().join(" ")).trim().to_string())
+                .unwrap_or_else(|| Self::collapse_whitespace(&el.text().collect::<Vec<_>>().join(" ")).trim().to_string());
+            let link_name = el
+                .select(&series_link_sel)
+                .next()
+                .map(|a| Self::collapse_whitespace(&a.text().collect::<Vec<_>>().join(" ")).trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let (part, regex_name) = if let Some(caps) = part_re.captures(&pos_text) {
+                let p = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
+                let n = caps.get(2).map(|m| m.as_str().trim().to_string()).unwrap_or_default();
+                (p, n)
+            } else {
+                let p = part_num_re
+                    .captures(&pos_text)
+                    .and_then(|c| c.get(1))
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(1);
+                (p, String::new())
+            };
+
+            let name = link_name.unwrap_or(regex_name);
+            if name.is_empty() && sid.is_none() {
+                return;
+            }
+            let previous_work_id = el
+                .select(&series_prev_sel)
+                .next()
+                .and_then(|a| a.value().attr("href"))
+                .and_then(Self::extract_work_id);
+            let next_work_id = el
+                .select(&series_next_sel)
+                .next()
+                .and_then(|a| a.value().attr("href"))
+                .and_then(Self::extract_work_id);
+
+            let info = SeriesInfo {
+                id: sid,
+                name,
+                part,
+                previous_work_id,
+                next_work_id,
+            };
+            if !meta.series.iter().any(|s| s.id == info.id && s.name == info.name && s.part == info.part) {
+                meta.series.push(info);
+            }
+        };
+
+        let mut found_series_item = false;
+        for el in document.select(&series_item_sel) {
+            found_series_item = true;
+            push_series(el);
+        }
+        if !found_series_item {
+            let fallback_sel = Selector::parse("dd.series span.position").unwrap();
+            for el in document.select(&fallback_sel) {
+                push_series(el);
             }
         }
 
@@ -323,13 +389,24 @@ impl Ao3Parser {
             for (idx, ch_node) in multi_chapters.into_iter().enumerate() {
                 let mut chapter = Chapter::new(idx + 1, format!("Chapter {}", idx + 1));
 
-                // Chapter title
+                // Chapter title & AO3 chapter id (used for chapter-specific comments)
                 let ch_title_sel = Selector::parse("div.chapter.preface h3.title, .preface.group h3.title").unwrap();
                 if let Some(t_el) = ch_node.select(&ch_title_sel).next() {
                     let title_text = t_el.text().collect::<Vec<_>>().join(" ");
                     let clean = title_text.trim();
                     if !clean.is_empty() {
                         chapter.title = clean.to_string();
+                    }
+                }
+                let ch_link_sel = Selector::parse("h3.title a[href*='/chapters/']").unwrap();
+                if let Some(a_el) = ch_node.select(&ch_link_sel).next() {
+                    if let Some(href) = a_el.value().attr("href") {
+                        if let Some(after) = href.split("/chapters/").nth(1) {
+                            let id: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                            if !id.is_empty() {
+                                chapter.id = Some(id);
+                            }
+                        }
                     }
                 }
 
@@ -342,8 +419,8 @@ impl Ao3Parser {
                     }
                 }
 
-                // Pre-notes
-                let pre_notes_sel = Selector::parse("div.chapter.preface .notes blockquote, .preface .notes blockquote").unwrap();
+                // Pre-notes (exclude `.end.notes` which sits in a `.chapter.preface.group` at the end of a chapter)
+                let pre_notes_sel = Selector::parse("div.chapter.preface div.notes:not(.end) blockquote, .preface div.notes:not(.end) blockquote").unwrap();
                 if let Some(n_el) = ch_node.select(&pre_notes_sel).next() {
                     let text = n_el.text().collect::<Vec<_>>().join("\n").trim().to_string();
                     if !text.is_empty() {
@@ -360,8 +437,8 @@ impl Ao3Parser {
                     }
                 }
 
-                // Body content: div[role="article"] or div.userstuff
-                let body_sel = Selector::parse("div[role='article'] div.userstuff, div.userstuff.module, div.userstuff").unwrap();
+                // Body content: div.userstuff.module[role="article"] or div.userstuff
+                let body_sel = Selector::parse("div.userstuff.module[role='article'], div[role='article'] div.userstuff, div.userstuff.module, div.userstuff").unwrap();
                 if let Some(body_el) = ch_node.select(&body_sel).next() {
                     chapter.paragraphs = Self::extract_paragraphs(body_el);
                 }
@@ -552,5 +629,70 @@ mod tests {
             Some("555123".to_string())
         );
         assert_eq!(Ao3Parser::extract_work_id("invalid url"), None);
+    }
+
+    #[test]
+    fn test_chapter_id_and_endnotes_separation() {
+        let html = r#"<html><body><div id="workskin">
+          <div class="preface group"><h2 class="title">My Fic</h2><h3 class="byline"><a rel="author" href="/users/a">a</a></h3></div>
+          <div id="chapters">
+            <div class="chapter" id="chapter-1">
+              <div class="chapter preface group">
+                <h3 class="title"><a href="/works/123/chapters/456789">Chapter 1</a>: Dawn</h3>
+              </div>
+              <div class="userstuff module" role="article"><h3 class="landmark heading">Chapter Text</h3><p>Hello world.</p></div>
+              <div class="chapter preface group">
+                <div class="end notes module" id="chapter_1_endnotes">
+                  <h3 class="heading">Notes:</h3>
+                  <blockquote class="userstuff"><p>End note only</p></blockquote>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div></body></html>"#;
+        let work = Ao3Parser::parse_work(html, "123").unwrap();
+        assert_eq!(work.chapters.len(), 1);
+        let ch = &work.chapters[0];
+        assert_eq!(ch.id.as_deref(), Some("456789"));
+        assert_eq!(ch.pre_notes, None);
+        assert_eq!(ch.post_notes.as_deref(), Some("End note only"));
+        assert_eq!(ch.paragraphs, vec!["Hello world.".to_string()]);
+    }
+
+    #[test]
+    fn test_series_metadata_parsing_with_nav_links() {
+        let html = r#"<html><body>
+          <dl class="work meta group">
+            <dd class="series">
+              <span class="series">
+                <span class="position">Part 2 of the <a href="/series/800334">Winter Archive</a> series</span>
+                <span class="previous"><a href="/works/111222">← Previous Work</a></span>
+                <a class="next" href="/works/333444">Next Work →</a>
+              </span>
+              <span class="series">
+                <span class="position">Part 1 of <a href="/series/900111">Side Stories</a></span>
+                <a class="next" href="/works/555666">Next Work →</a>
+              </span>
+            </dd>
+          </dl>
+          <div id="workskin">
+            <div class="preface group"><h2 class="title">Part Two</h2></div>
+            <div id="chapters"><div class="userstuff"><p>Body.</p></div></div>
+          </div>
+        </body></html>"#;
+        let doc = Html::parse_document(html);
+        let meta = Ao3Parser::parse_metadata(&doc, "222333");
+        assert_eq!(meta.series.len(), 2);
+        assert_eq!(meta.series[0].id.as_deref(), Some("800334"));
+        assert_eq!(meta.series[0].name, "Winter Archive");
+        assert_eq!(meta.series[0].part, 2);
+        assert_eq!(meta.series[0].previous_work_id.as_deref(), Some("111222"));
+        assert_eq!(meta.series[0].next_work_id.as_deref(), Some("333444"));
+
+        assert_eq!(meta.series[1].id.as_deref(), Some("900111"));
+        assert_eq!(meta.series[1].name, "Side Stories");
+        assert_eq!(meta.series[1].part, 1);
+        assert_eq!(meta.series[1].previous_work_id, None);
+        assert_eq!(meta.series[1].next_work_id.as_deref(), Some("555666"));
     }
 }

@@ -46,7 +46,88 @@ fun libraryScreen(a: MainActivity): View {
     // The shelves count, and filter, within the collection shown.
     val all = if (members == null) whole else whole.filter { it.getJSONObject("meta").getString("id") in members }
     val box = a.column()
-    box.addView(a.header("Library", logo = true))
+    val hdrRow = a.row()
+    hdrRow.addView(a.header("Library", logo = true), LinearLayout.LayoutParams(0, -2, 1f))
+    val checkBtn = a.iconButton(
+        R.drawable.ic_refresh,
+        if (st.checkingUpdates) p.muted else p.text,
+        if (st.checkingUpdates) "Checking WIP works…" else "Check AO3 WIP works for new chapters",
+    ) {
+        if (st.checkingUpdates) return@iconButton
+        st.checkingUpdates = true
+        a.toast("Checking incomplete AO3 works for new chapters…")
+        a.rebuild()
+        Core.background("library.check_updates", JSONObject(), slow = true) { r ->
+            st.checkingUpdates = false
+            r.onSuccess {
+                val o = it as JSONObject
+                val checked = o.optInt("checked", 0)
+                val updCount = o.optJSONArray("updated")?.length() ?: 0
+                val err = o.strOrEmpty("error")
+                val msg = when {
+                    updCount > 0 -> "$updCount saved work${if (updCount == 1) "" else "s"} ha${if (updCount == 1) "s" else "ve"} new chapters!"
+                    err.isNotBlank() -> "Checked $checked works before pause: $err"
+                    checked == 0 -> "No incomplete AO3 works in library."
+                    else -> "Checked $checked works — all caught up."
+                }
+                a.toast(msg)
+            }.onFailure { a.toast(it.message ?: "Couldn't check updates") }
+            if (a.currentTab == MainActivity.LIBRARY) a.rebuild()
+        }
+    }
+    hdrRow.addView(checkBtn, lp(-2).apply { rightMargin = a.dp(12) })
+    box.addView(hdrRow)
+
+    val upd = a.availableUpdate
+    if (upd != null && !a.updateDismissed) {
+        val banner = a.row().apply {
+            background = rounded(alpha(p.accent, 0.12f), a.dpf(12), alpha(p.accent, 0.35f), a.dp(1))
+            setPadding(a.dp(14), a.dp(10), a.dp(8), a.dp(10))
+        }
+        val bCol = a.column()
+        bCol.addView(a.label("Flax Reader v${upd.optString("latest_version")} available", 14f, p.text, bold = true))
+        upd.optString("published_date").takeIf { it.isNotBlank() }?.let {
+            bCol.addView(a.label("Released $it", 12f, p.muted))
+        }
+        banner.addView(bCol, LinearLayout.LayoutParams(0, -2, 1f))
+        banner.addView(a.button("Download", Kind.Tonal, R.drawable.ic_download) {
+            val dl = upd.optString("download_url").takeIf { it.startsWith("http") }
+                ?: upd.optString("release_url").takeIf { it.startsWith("http") }
+                ?: "https://github.com/AgastyaShenoy/flax-reader/releases"
+            openUrl(a, dl)
+        }, lp(-2).apply { leftMargin = a.dp(8) })
+        banner.addView(a.iconButton(R.drawable.ic_close, p.muted, "Dismiss update notice") {
+            a.updateDismissed = true
+            a.rebuild()
+        })
+        box.addView(banner, lp(bottom = a.dp(8)).apply { leftMargin = a.dp(16); rightMargin = a.dp(16) })
+    }
+
+    val updatedWips = whole.filter { e ->
+        val m = e.getJSONObject("meta")
+        val rem = if (e.isNull("remote_chapters")) 0 else e.optInt("remote_chapters", 0)
+        rem > m.optInt("chapters", 0) || (e.isNull("remote_chapters") && e.optBoolean("updated_mark"))
+    }
+    val followsUnread = runCatching { Core.obj("follows").optInt("unread", 0) }.getOrDefault(0)
+    if (updatedWips.isNotEmpty() || followsUnread > 0) {
+        val hCard = a.row().apply {
+            background = rounded(p.notesBg, a.dpf(12), p.border, a.dp(1))
+            setPadding(a.dp(14), a.dp(10), a.dp(12), a.dp(10))
+        }
+        val parts = mutableListOf<String>()
+        if (updatedWips.isNotEmpty()) parts += "${updatedWips.size} saved WIP${if (updatedWips.size == 1) "" else "s"} updated"
+        if (followsUnread > 0) parts += "$followsUnread new in Following"
+        val hText = a.column()
+        hText.addView(a.label("Updates available", 13.5f, p.text, bold = true))
+        hText.addView(a.label(parts.joinToString("  ·  "), 12f, p.muted))
+        hCard.addView(hText, LinearLayout.LayoutParams(0, -2, 1f))
+        if (followsUnread > 0) {
+            hCard.addView(a.button("Following", Kind.Tonal, R.drawable.ic_follow) {
+                a.show(MainActivity.FOLLOWING)
+            }, lp(-2).apply { leftMargin = a.dp(8) })
+        }
+        box.addView(hCard, lp(bottom = a.dp(8)).apply { leftMargin = a.dp(16); rightMargin = a.dp(16) })
+    }
 
     val search = a.input("Search title, author or tag")
     search.setText(st.query)
@@ -214,7 +295,15 @@ private fun workCard(a: MainActivity, e: JSONObject, collections: List<JSONObjec
     val id = m.getString("id")
     val card = a.card()
 
+    val remCh = if (e.isNull("remote_chapters")) 0 else e.optInt("remote_chapters", 0)
+    val localCh = m.optInt("chapters", 1)
+    val newChCount = (remCh - localCh).coerceAtLeast(0)
+    val hasUpdate = newChCount > 0 || (e.isNull("remote_chapters") && e.optBoolean("updated_mark"))
+
     val top = a.row()
+    if (hasUpdate) {
+        top.addView(a.markBadge(if (newChCount > 0) "+$newChCount ch" else "Updated"), lp(-2).apply { rightMargin = a.dp(8) })
+    }
     top.addView(a.label(m.getString("title"), 17f, p.text, bold = true, lines = 2).apply { setOnClickListener { a.openWork(id) } },
         LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
     val fav = e.getBoolean("favorite")
@@ -226,11 +315,42 @@ private fun workCard(a: MainActivity, e: JSONObject, collections: List<JSONObjec
 
     val fandoms = m.getJSONArray("fandoms").strings().take(2)
     val authors = m.getJSONArray("authors").strings()
-    // No "by" for a book that names no author (a PDF that doesn't say).
-    val by = listOfNotNull(authors.takeIf { it.isNotEmpty() }?.let { "by " + it.joinToString(", ") }, fandoms.takeIf { it.isNotEmpty() }?.joinToString(", ")).joinToString("  ·  ")
-    if (by.isNotEmpty()) card.addView(a.label(by, 13f, p.muted, lines = 1), lp(top = a.dp(2)))
+    if (m.optBoolean("ao3", false)) {
+        if (authors.isNotEmpty()) card.addView(tappableText(a, authors, "author", prefix = "by ", textSize = 13f, maxLines = 1), lp(top = a.dp(2)))
+        if (fandoms.isNotEmpty()) card.addView(tappableText(a, fandoms, "tag", separator = ", ", textSize = 12.5f, maxLines = 1), lp(top = a.dp(2)))
+    } else {
+        // No "by" for a book that names no author (a PDF that doesn't say).
+        val by = listOfNotNull(authors.takeIf { it.isNotEmpty() }?.let { "by " + it.joinToString(", ") }, fandoms.takeIf { it.isNotEmpty() }?.joinToString(", ")).joinToString("  ·  ")
+        if (by.isNotEmpty()) card.addView(a.label(by, 13f, p.muted, lines = 1), lp(top = a.dp(2)))
+    }
 
-    card.addView(a.pillScroller(workPills(a, m)), lp(top = a.dp(10)))
+    val seriesArr = m.optJSONArray("series")
+    if (seriesArr != null && seriesArr.length() > 0) {
+        val sObj = seriesArr.getJSONObject(0)
+        val sId = sObj.strOrEmpty("id")
+        val sName = sObj.strOrEmpty("name")
+        val part = sObj.optInt("part", 1)
+        if (sName.isNotEmpty()) {
+            val extra = if (seriesArr.length() > 1) " (+${seriesArr.length() - 1} more)" else ""
+            card.addView(a.label("Part $part of $sName$extra", 12.5f, p.accentText, bold = true, lines = 1).apply {
+                setOnClickListener {
+                    if (sId.isNotEmpty()) openSeriesDialog(a, sId, sName)
+                    else searchForTag(a, "tag", sName)
+                }
+            }, lp(top = a.dp(4)))
+        }
+    }
+
+    card.addView(a.pillScroller(workPills(a, m) { ship -> showTagActions(a, "tag", ship) }), lp(top = a.dp(10)))
+
+    val note = e.optString("personal_notes").trim()
+    if (note.isNotEmpty()) {
+        card.addView(a.label("Note: $note", 12.5f, alpha(p.text, 0.85f), lines = 2).apply {
+            background = rounded(p.notesBg, a.dpf(8))
+            setPadding(a.dp(10), a.dp(6), a.dp(10), a.dp(6))
+            setOnClickListener { openPersonalNoteDialog(a, id, m.getString("title"), note) }
+        }, lp(top = a.dp(8)))
+    }
 
     val summary = m.getString("summary").split(Regex("\\s+")).joinToString(" ").trim()
     if (summary.isNotEmpty()) card.addView(a.label(summary, 13.5f, alpha(p.text, 0.85f), lines = 3).apply { setLineSpacing(0f, 1.15f) }, lp(top = a.dp(10)))
@@ -268,6 +388,14 @@ private fun workCard(a: MainActivity, e: JSONObject, collections: List<JSONObjec
 
     val actions = a.row()
     actions.addView(a.button(if (completed) "Read again" else if (started) "Resume" else "Read", Kind.Tonal, R.drawable.ic_book) { a.openWork(id) })
+    if (hasUpdate && m.optBoolean("ao3", false)) {
+        actions.addView(a.button("Update", Kind.Secondary, R.drawable.ic_refresh) {
+            a.toast("Updating “${m.getString("title")}”…")
+            a.startFetch(id, open = false, done = {
+                if (a.currentTab == MainActivity.LIBRARY) a.rebuild()
+            })
+        }, lp(-2).apply { leftMargin = a.dp(8) })
+    }
     val shelf = SHELVES.firstOrNull { it.first == e.getString("shelf") }?.second ?: "Reading"
     val shelfBtn = a.button(shelf) {}
     shelfBtn.setOnClickListener {
@@ -283,13 +411,18 @@ private fun workCard(a: MainActivity, e: JSONObject, collections: List<JSONObjec
     actions.addView(shelfBtn, lp(LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = a.dp(8) })
     actions.addView(View(a), LinearLayout.LayoutParams(0, 1, 1f))
     lateinit var more: View
-    more = a.iconButton(R.drawable.ic_more, p.text, if (pdfPages > 0) "More: collections or delete" else "More: collections, export or delete") {
+    more = a.iconButton(R.drawable.ic_more, p.text, if (pdfPages > 0) "More: collections, note or delete" else "More: note, bookmark, collections, export or delete") {
         val menu = a.popupMenu(more)
+        menu.menu.add(0, 96, 10, "Personal note…")
+        if (m.optBoolean("ao3", false)) {
+            menu.menu.add(0, 95, 11, "Bookmark work…")
+            menu.menu.add(0, 94, 12, "Mark for Later")
+        }
         // In or out of each collection (ids from 100), a new one, export (a PDF is already its
         // own file: nothing to export), and delete.
         collections.forEachIndexed { i, c ->
             val has = c.getJSONArray("works").strings().contains(id)
-            menu.menu.add(0, 100 + i, i, if (has) "Remove from “${c.getString("name")}”" else "Add to “${c.getString("name")}”")
+            menu.menu.add(0, 100 + i, 20 + i, if (has) "Remove from “${c.getString("name")}”" else "Add to “${c.getString("name")}”")
         }
         menu.menu.add(0, 98, 50, "New collection…")
         if (pdfPages == 0) EXPORTS.forEachIndexed { i, (_, name, _) -> menu.menu.add(0, i, 60 + i, "Export as $name") }
@@ -305,6 +438,9 @@ private fun workCard(a: MainActivity, e: JSONObject, collections: List<JSONObjec
                     a.toast(if (on) "Added to “${c.getString("name")}”" else "Removed from “${c.getString("name")}”")
                     a.rebuild()
                 }
+                it.itemId == 96 -> openPersonalNoteDialog(a, id, m.getString("title"), e.optString("personal_notes"))
+                it.itemId == 95 -> openBookmarkWorkDialog(a, id, m.getString("title"), m, e.optString("personal_notes"))
+                it.itemId == 94 -> openMarkForLaterAction(a, id, m.getString("title"), m)
                 it.itemId == 98 -> nameCollection(a, "New collection", "", "Create") { name ->
                     Core.req("collections.create", json("name" to name, "work" to id))
                     a.toast("Added to “$name”")
@@ -328,7 +464,7 @@ private fun workCard(a: MainActivity, e: JSONObject, collections: List<JSONObjec
 
 /** Rating, categories, warnings (other than "none"), up to `ships` relationships and the
  *  complete/in-progress status: the pills on a work card. `w` is a work's meta JSON. */
-fun workPills(a: MainActivity, w: JSONObject, ships: Int = 3): LinearLayout {
+fun workPills(a: MainActivity, w: JSONObject, ships: Int = 3, onShipClick: ((String) -> Unit)? = null): LinearLayout {
     val pills = a.row()
     val gap = { lp(LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = a.dp(6) } }
     // Books from files have no AO3 rating or completion status: only their real tags show.
@@ -336,7 +472,11 @@ fun workPills(a: MainActivity, w: JSONObject, ships: Int = 3): LinearLayout {
     if (ao3) pills.addView(a.markerPill(w.getString("rating"), Pal.opaque(w.getInt("rating_color"))), gap())
     for (c in w.getJSONArray("categories").objects()) pills.addView(a.markerPill(c.getString("name"), Pal.opaque(c.getInt("color"))), gap())
     for (x in w.getJSONArray("warnings").strings().filter { !it.contains("No Archive Warnings") }) pills.addView(a.markerPill(x, WARNING_RED), gap())
-    for (r in w.getJSONArray("relationships").strings().take(ships)) pills.addView(a.shipPill(r), gap())
+    for (r in w.getJSONArray("relationships").strings().take(ships)) {
+        val pill = a.shipPill(r)
+        if (onShipClick != null) pill.setOnClickListener { onShipClick(r) }
+        pills.addView(pill, gap())
+    }
     if (ao3) pills.addView(a.tagPill(if (w.getBoolean("complete")) "Complete" else "In progress", quiet = true))
     return pills
 }

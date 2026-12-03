@@ -246,9 +246,9 @@ impl AccountView {
                 ui.add_space(8.0);
 
                 // Alternative: Cookie Login
-                ui.collapsing("Alternative: Sign in with Session Cookie (_otw_remember_me)", |ui| {
+                ui.collapsing("Alternative: Sign in with Session Cookie (remember_user_token)", |ui| {
                     ui.label(
-                        RichText::new("If you have two-factor authentication or prefer not entering your password, you can copy your '_otw_remember_me' cookie value from your web browser.")
+                        RichText::new("If you have two-factor authentication or prefer not entering your password, you can copy your 'remember_user_token' or '_otwarchive_session' cookie value from your web browser.")
                             .size(12.0)
                             .color(colors.text_muted),
                     );
@@ -257,7 +257,7 @@ impl AccountView {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.cookie_input)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Paste _otw_remember_me or _otw_session value..."),
+                            .hint_text("Paste remember_user_token or _otwarchive_session value..."),
                     );
 
                     ui.add_space(6.0);

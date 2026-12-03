@@ -217,7 +217,7 @@ impl AccountScreen {
             ui.text("Use a session cookie instead", &TextStyle::ui(13.5), r.x + 70.0, y + 117.0, c.text);
             if self.show_cookie {
                 let cr = Rect::new(r.x + 18.0, y + 154.0, r.w - 36.0 - 112.0, 36.0);
-                let cresp = ui.text_input(id("acct-cookie"), cr, &mut self.cookie, "Value of the _otw_remember_me cookie", true);
+                let cresp = ui.text_input(id("acct-cookie"), cr, &mut self.cookie, "Value of remember_user_token or _otwarchive_session cookie", true);
                 let can_apply = !self.busy.contains(AO3) && !self.cookie.trim().is_empty();
                 let apply = ui.button_ex(id("acct-cookie-apply"), Rect::new(cr.right() + 8.0, cr.y, 104.0, 36.0), "Apply", None, ButtonKind::Secondary, can_apply);
                 if can_apply && (apply || cresp.submitted) {

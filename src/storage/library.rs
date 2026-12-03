@@ -18,6 +18,38 @@ pub struct LibraryData {
     /// files are removed next time the library opens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_deletes: Vec<String>,
+    /// Deletion tombstones (work id -> deleted timestamp) for cross-device sync.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub deleted_works: HashMap<String, chrono::DateTime<Utc>>,
+    /// AO3 works the user has left kudos on (work id -> timestamp), synced across devices.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub kudosed_works: HashMap<String, chrono::DateTime<Utc>>,
+    /// Known higher chapter counts discovered during WIP update checks (work id -> remote chapters).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub remote_chapters: HashMap<String, u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StatCount {
+    pub name: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReadingStats {
+    pub total_works: usize,
+    pub downloaded_works: usize,
+    pub completed_works: usize,
+    pub in_progress_works: usize,
+    pub marked_for_later: usize,
+    pub favorites: usize,
+    pub kudosed_works: usize,
+    pub total_words_read: usize,
+    pub total_bookmarks: usize,
+    pub total_highlights: usize,
+    pub top_fandoms: Vec<StatCount>,
+    pub top_relationships: Vec<StatCount>,
+    pub top_authors: Vec<StatCount>,
 }
 
 /// A collection the reader made, like a folder of books. A book can be in several, and
@@ -57,9 +89,25 @@ impl LibraryManager {
         self.works_dir().join(format!("{work_id}.json"))
     }
 
+    pub fn work_file_path_pub(&self, work_id: &str) -> PathBuf {
+        self.work_file_path(work_id)
+    }
+
     /// Folder holding a work's pictures (EPUB illustrations, covers).
     fn resource_dir(&self, work_id: &str) -> PathBuf {
         self.works_dir().join(format!("{work_id}.res"))
+    }
+
+    pub fn resource_dir_pub(&self, work_id: &str) -> PathBuf {
+        self.resource_dir(work_id)
+    }
+
+    pub fn data(&self) -> &LibraryData {
+        &self.data
+    }
+
+    pub fn data_mut(&mut self) -> &mut LibraryData {
+        &mut self.data
     }
 
     /// Where a work's picture `name` is kept. `name` comes from `rich_text::image_source`,
@@ -118,6 +166,15 @@ impl LibraryManager {
             self.data.entries.insert(work_id.clone(), entry);
         }
 
+        self.data.deleted_works.remove(&work_id);
+        if self
+            .data
+            .remote_chapters
+            .get(&work_id)
+            .is_some_and(|&rem| work.meta.stats.chapters_published >= rem)
+        {
+            self.data.remote_chapters.remove(&work_id);
+        }
         self.touch_history(&work_id);
         self.save()
     }
@@ -220,6 +277,7 @@ impl LibraryManager {
     pub fn toggle_favorite(&mut self, work_id: &str) {
         if let Some(entry) = self.data.entries.get_mut(work_id) {
             entry.is_favorite = !entry.is_favorite;
+            entry.progress.last_read = Utc::now();
             let _ = self.save();
         }
     }
@@ -228,6 +286,7 @@ impl LibraryManager {
     pub fn set_shelf(&mut self, work_id: &str, shelf: ShelfStatus) {
         if let Some(entry) = self.data.entries.get_mut(work_id) {
             entry.shelf = shelf;
+            entry.progress.last_read = Utc::now();
             let _ = self.save();
         }
     }
@@ -260,14 +319,167 @@ impl LibraryManager {
     pub fn delete_work(&mut self, work_id: &str) {
         self.data.entries.remove(work_id);
         self.data.recent_history.retain(|id| id != work_id);
+        self.data.remote_chapters.remove(work_id);
         for c in &mut self.data.collections {
             c.works.retain(|id| id != work_id);
         }
+        self.data.deleted_works.insert(work_id.to_string(), Utc::now());
         // A PDF still open in the reader can't be deleted yet: it goes on the next start.
         if !self.remove_files(work_id) && !self.data.pending_deletes.iter().any(|d| d == work_id) {
             self.data.pending_deletes.push(work_id.to_string());
         }
         let _ = self.save();
+    }
+
+    pub fn record_kudos(&mut self, work_id: &str) {
+        if work_id.is_empty() {
+            return;
+        }
+        self.data.kudosed_works.insert(work_id.to_string(), Utc::now());
+        let _ = self.save();
+    }
+
+    pub fn has_kudosed(&self, work_id: &str) -> bool {
+        self.data.kudosed_works.contains_key(work_id)
+    }
+
+    pub fn set_personal_note(&mut self, work_id: &str, note: String) -> bool {
+        if let Some(entry) = self.data.entries.get_mut(work_id) {
+            entry.personal_notes = note;
+            entry.progress.last_read = Utc::now();
+            let _ = self.save();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_remote_chapters(&mut self, work_id: &str, chapters: u32) {
+        self.data.remote_chapters.insert(work_id.to_string(), chapters);
+        let _ = self.save();
+    }
+
+    pub fn remote_chapters(&self, work_id: &str) -> Option<u32> {
+        let &rem = self.data.remote_chapters.get(work_id)?;
+        let cur = self.data.entries.get(work_id)?.meta.stats.chapters_published;
+        (rem > cur).then_some(rem)
+    }
+
+    /// Ensures `meta.id` exists in the library (creating a metadata stub if not downloaded yet),
+    /// updates shelf/favorite/collection/note locally so it works identically with sync when signed out.
+    pub fn ensure_entry(
+        &mut self,
+        meta: &WorkMeta,
+        shelf: Option<ShelfStatus>,
+        favorite: Option<bool>,
+        collection: Option<&str>,
+        note: Option<&str>,
+    ) {
+        if meta.id.is_empty() {
+            return;
+        }
+        self.data.deleted_works.remove(&meta.id);
+        let entry = self.data.entries.entry(meta.id.clone()).or_insert_with(|| LibraryEntry {
+            meta: meta.clone(),
+            shelf: shelf.unwrap_or(ShelfStatus::Reading),
+            is_favorite: favorite.unwrap_or(false),
+            progress: ReadingProgress::default(),
+            bookmarks: Vec::new(),
+            highlights: Vec::new(),
+            downloaded_at: Utc::now(),
+            local_file_exists: false,
+            personal_notes: String::new(),
+        });
+        if let Some(s) = shelf {
+            entry.shelf = s;
+        }
+        if let Some(fav) = favorite {
+            entry.is_favorite |= fav;
+        }
+        if let Some(n) = note {
+            let trimmed = n.trim();
+            if !trimmed.is_empty() {
+                entry.personal_notes = trimmed.to_string();
+            }
+        }
+        if shelf.is_some() || favorite.is_some() || note.is_some() {
+            entry.progress.last_read = Utc::now();
+        }
+        if let Some(col_name) = collection {
+            if let Some(cid) = self.create_collection(col_name) {
+                self.set_in_collection(&cid, &meta.id, true);
+            }
+        }
+        self.touch_history(&meta.id);
+        let _ = self.save();
+    }
+
+    pub fn clear_history(&mut self) {
+        self.data.recent_history.clear();
+        let _ = self.save();
+    }
+
+    pub fn reading_stats(&self) -> ReadingStats {
+        let mut stats = ReadingStats {
+            total_works: self.data.entries.len(),
+            kudosed_works: self.data.kudosed_works.len(),
+            ..ReadingStats::default()
+        };
+        let mut fandoms: HashMap<String, usize> = HashMap::new();
+        let mut ships: HashMap<String, usize> = HashMap::new();
+        let mut authors: HashMap<String, usize> = HashMap::new();
+
+        for e in self.data.entries.values() {
+            if e.local_file_exists {
+                stats.downloaded_works += 1;
+            }
+            if e.progress.completed || e.shelf == ShelfStatus::Completed {
+                stats.completed_works += 1;
+                stats.total_words_read += e.meta.stats.words;
+            } else if e.progress.percentage > 0.5 || e.progress.current_chapter > 1 {
+                stats.in_progress_works += 1;
+                let est = ((e.meta.stats.words as f64) * (e.progress.percentage as f64 / 100.0)).round() as usize;
+                stats.total_words_read += est;
+            }
+            if e.shelf == ShelfStatus::MarkedForLater {
+                stats.marked_for_later += 1;
+            }
+            if e.is_favorite || e.shelf == ShelfStatus::Favorites {
+                stats.favorites += 1;
+            }
+            stats.total_bookmarks += e.bookmarks.len();
+            stats.total_highlights += e.highlights.len();
+
+            for f in &e.meta.fandoms {
+                let k = f.trim();
+                if !k.is_empty() {
+                    *fandoms.entry(k.to_string()).or_default() += 1;
+                }
+            }
+            for s in &e.meta.relationships {
+                let k = s.trim();
+                if !k.is_empty() {
+                    *ships.entry(k.to_string()).or_default() += 1;
+                }
+            }
+            for a in &e.meta.authors {
+                let k = a.trim();
+                if !k.is_empty() && !k.eq_ignore_ascii_case("Anonymous") && !k.contains("orphan_account") {
+                    *authors.entry(k.to_string()).or_default() += 1;
+                }
+            }
+        }
+
+        fn top_n(map: HashMap<String, usize>, limit: usize) -> Vec<StatCount> {
+            let mut v: Vec<StatCount> = map.into_iter().map(|(name, count)| StatCount { name, count }).collect();
+            v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+            v.truncate(limit);
+            v
+        }
+        stats.top_fandoms = top_n(fandoms, 6);
+        stats.top_relationships = top_n(ships, 6);
+        stats.top_authors = top_n(authors, 6);
+        stats
     }
 
     /// Frees disk space by deleting the text of works that can be downloaded again when opened
@@ -310,6 +522,7 @@ impl LibraryManager {
     pub fn import_known(&mut self, metas: &[WorkMeta], collection: &str, shelf: ShelfStatus, favorite: bool) -> (usize, usize) {
         let mut added = 0;
         for m in metas.iter().filter(|m| !m.id.is_empty()) {
+            self.data.deleted_works.remove(&m.id);
             let entry = self.data.entries.entry(m.id.clone()).or_insert_with(|| {
                 added += 1;
                 LibraryEntry {
@@ -521,6 +734,46 @@ mod tests {
         // Importing again adds nothing new.
         assert_eq!(lib.import_known(&[meta("b")], "AO3 bookmarks", ShelfStatus::MarkedForLater, true), (0, 1));
         assert_eq!(lib.collections().len(), 1);
+        let _ = fs::remove_dir_all(&lib.base_dir);
+    }
+
+    #[test]
+    fn notes_kudos_remote_chapters_and_reading_stats() {
+        let mut lib = library("stats", &["42"]);
+        if let Some(e) = lib.data.entries.get_mut("42") {
+            e.meta.fandoms = vec!["Fandom A".into()];
+            e.meta.relationships = vec!["A/B".into()];
+            e.meta.authors = vec!["WriterOne".into()];
+            e.meta.stats.words = 10000;
+            e.meta.stats.chapters_published = 3;
+            e.progress.completed = true;
+            e.progress.percentage = 100.0;
+        }
+        lib.record_kudos("42");
+        assert!(lib.has_kudosed("42"));
+        assert!(lib.set_personal_note("42", "Re-read in winter".into()));
+        lib.set_remote_chapters("42", 4);
+        assert_eq!(lib.remote_chapters("42"), Some(4));
+
+        lib.ensure_entry(
+            &WorkMeta { id: "99".into(), title: "Later Fic".into(), fandoms: vec!["Fandom A".into()], ..WorkMeta::default() },
+            Some(ShelfStatus::MarkedForLater),
+            Some(true),
+            Some("AO3 bookmarks"),
+            Some("Saved from search"),
+        );
+        let e99 = lib.get_entry("99").unwrap();
+        assert_eq!(e99.shelf, ShelfStatus::MarkedForLater);
+        assert!(e99.is_favorite);
+        assert_eq!(e99.personal_notes, "Saved from search");
+
+        let st = lib.reading_stats();
+        assert_eq!(st.total_works, 2);
+        assert_eq!(st.completed_works, 1);
+        assert_eq!(st.kudosed_works, 1);
+        assert_eq!(st.total_words_read, 10000);
+        assert_eq!(st.top_fandoms[0].name, "Fandom A");
+        assert_eq!(st.top_fandoms[0].count, 2);
         let _ = fs::remove_dir_all(&lib.base_dir);
     }
 }

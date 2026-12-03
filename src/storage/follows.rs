@@ -170,6 +170,19 @@ impl FollowStore {
         Ok(id)
     }
 
+    /// Adds a followed feed if it isn't already followed (used when merging synced feeds).
+    pub fn add_if_missing(&mut self, feed: Feed) -> bool {
+        let taken = if feed.link.is_empty() {
+            self.is_following(feed.kind, &feed.name)
+        } else {
+            self.is_following_link(&feed.link)
+        };
+        if taken {
+            return false;
+        }
+        self.add(feed).is_ok()
+    }
+
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
         self.follows.retain(|f| f.id() != id);
         self.save()

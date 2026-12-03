@@ -11,7 +11,7 @@ use crate::ao3::models::{WorkMeta, WorkRating};
 use crate::ao3::parser::Ao3Parser;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use crate::ao3::search::{Blurb, Feed, FeedKind, ItemLink, SearchQuery, SortBy, Tri};
+use crate::ao3::search::{apply_local_feed_filter, Blurb, Feed, FeedFilter, FeedKind, ItemLink, Listing, SearchQuery, SortBy, Tri};
 use crate::storage::follows::{FollowStore, Mark, Scope, STALE_MINUTES};
 use crate::storage::library::LibraryManager;
 
@@ -45,6 +45,7 @@ pub enum BrowseAction {
     Check(Target),
     MarkRead(Target),
     FeedPage(Feed, u32),
+    FeedFiltered { key: String, feed: Feed, filter: FeedFilter, page: u32 },
     OpenUrl(String),
     /// Follow a story from a link (it downloads first).
     FollowStory(String),
@@ -728,6 +729,25 @@ const KINDS: [(FeedKind, &str, &str, &str); 5] = [
 /// A followed story or a catalogue's book: shorter than an AO3 work's card.
 const ITEM_H: f32 = 132.0;
 
+const FEED_SORTS: [(SortBy, &str); 9] = [
+    (SortBy::Updated, "Latest"),
+    (SortBy::Kudos, "Kudos"),
+    (SortBy::Hits, "Hits"),
+    (SortBy::Bookmarks, "Bookmarks"),
+    (SortBy::Comments, "Comments"),
+    (SortBy::Words, "Words"),
+    (SortBy::Posted, "Date posted"),
+    (SortBy::Title, "Title"),
+    (SortBy::Author, "Author"),
+];
+const TIMEFRAMES: [(&str, &str); 5] = [
+    ("", "Any time"),
+    ("7d", "Last 7 days"),
+    ("30d", "Last 30 days"),
+    ("6m", "Last 6 months"),
+    ("1y", "Last year"),
+];
+
 pub struct FollowingScreen {
     /// Index into KINDS: which kind of feed the screen shows.
     tab: usize,
@@ -746,6 +766,22 @@ pub struct FollowingScreen {
     pub more_next: bool,
     pub more_busy: bool,
     auto_checked: bool,
+    /// Sort & filter state for AO3 Following feeds.
+    pub filter: FeedFilter,
+    draft_filter: FeedFilter,
+    filters_open: bool,
+    filter_words_min: String,
+    filter_words_max: String,
+    filter_kudos_min: String,
+    pub filtered_works: Vec<Blurb>,
+    pub filtered_page: u32,
+    pub filtered_next: bool,
+    pub filtered_busy: bool,
+    pub filtered_error: Option<String>,
+    pub filtered_total: Option<u64>,
+    filtered_key: String,
+    tab_picked: bool,
+    visited_kinds: Vec<FeedKind>,
 }
 
 impl Default for FollowingScreen {
@@ -764,6 +800,21 @@ impl Default for FollowingScreen {
             more_next: true,
             more_busy: false,
             auto_checked: false,
+            filter: FeedFilter::default(),
+            draft_filter: FeedFilter::default(),
+            filters_open: false,
+            filter_words_min: String::new(),
+            filter_words_max: String::new(),
+            filter_kudos_min: String::new(),
+            filtered_works: Vec::new(),
+            filtered_page: 0,
+            filtered_next: false,
+            filtered_busy: false,
+            filtered_error: None,
+            filtered_total: None,
+            filtered_key: String::new(),
+            tab_picked: false,
+            visited_kinds: Vec::new(),
         }
     }
 }
@@ -922,7 +973,23 @@ impl FollowingScreen {
         let c = ui.c;
         let w = (body.w - 48.0).min(MAX_W);
         let x = body.x + (body.w - w) / 2.0;
+        if !self.tab_picked {
+            self.tab_picked = true;
+            let cur_kind = KINDS[self.tab].0;
+            if follows.unread_count(Scope::Kind(cur_kind)) == 0 && !follows.list().iter().any(|f| f.feed.kind == cur_kind) {
+                if let Some(i) = KINDS
+                    .iter()
+                    .position(|(k, _, _, _)| follows.unread_count(Scope::Kind(*k)) > 0)
+                    .or_else(|| KINDS.iter().position(|(k, _, _, _)| follows.list().iter().any(|f| f.feed.kind == *k)))
+                {
+                    self.tab = i;
+                }
+            }
+        }
         let (kind, _, hint, plural) = KINDS[self.tab];
+        if follows.unread_count(Scope::Kind(kind)) > 0 && !self.visited_kinds.contains(&kind) {
+            self.visited_kinds.push(kind);
+        }
         if self.selected.as_deref().is_some_and(|s| follows.get(s).is_none_or(|f| f.feed.kind != kind)) {
             self.selected = None;
         }
@@ -976,6 +1043,7 @@ impl FollowingScreen {
         let mut tab = self.tab;
         if ui.segmented_counts(id("fol-tabs"), Rect::new(x, y, (140.0 * tabs.len() as f32).min(w), 34.0), &tabs, &mut tab, Badge::New) {
             self.tab = tab;
+            self.tab_picked = true;
             self.select(None, ui);
             return out;
         }
@@ -1036,6 +1104,8 @@ impl FollowingScreen {
         y += 42.0;
 
         let sel = self.selected.as_deref().and_then(|s| follows.get(s));
+        let sel_feed = sel.map(|f| f.feed.clone()).filter(|f| f.kind.is_ao3());
+        let sel_error = sel.and_then(|f| f.error.clone());
         if let Some(f) = sel {
             let mut info = format!("{} · {}", kind.label(), f.feed.name);
             if let Some(t) = f.total {
@@ -1062,42 +1132,200 @@ impl FollowingScreen {
             y += 44.0;
         }
 
+        if kind.is_ao3() {
+            let active_n = self.filter_active_count();
+            let mut filter_changed = false;
+            let sort_cur = FEED_SORTS.iter().position(|(s, _)| *s == self.filter.sort).or(Some(0));
+            let sort_label = format!("Sort: {}", FEED_SORTS[sort_cur.unwrap_or(0)].1);
+            let sort_items: Vec<(&str, bool)> = FEED_SORTS.iter().map(|(_, l)| (*l, false)).collect();
+            let sort_w = (ui.button_width("Sort: Date posted", Some("\u{E8CB}"))).max(144.0);
+            let mut bx = x;
+            if let Some(i) = ui.menu_button(id("fol-sort"), Rect::new(bx, y, sort_w, 34.0), &sort_label, Some("\u{E8CB}"), &sort_items, sort_cur) {
+                self.filter.sort = FEED_SORTS[i].0;
+                self.draft_filter.sort = self.filter.sort;
+                filter_changed = true;
+            }
+            bx += sort_w + 8.0;
+
+            let tf_cur = TIMEFRAMES.iter().position(|(k, _)| *k == self.filter.timeframe.as_str()).or(Some(0));
+            let tf_label = TIMEFRAMES[tf_cur.unwrap_or(0)].1;
+            let tf_items: Vec<(&str, bool)> = TIMEFRAMES.iter().map(|(_, l)| (*l, false)).collect();
+            let tf_w = (ui.button_width("Last 6 months", Some(icons::HISTORY))).max(132.0);
+            if let Some(i) = ui.menu_button(id("fol-tf"), Rect::new(bx, y, tf_w, 34.0), tf_label, Some(icons::HISTORY), &tf_items, tf_cur) {
+                self.filter.timeframe = TIMEFRAMES[i].0.to_string();
+                self.draft_filter.timeframe = self.filter.timeframe.clone();
+                filter_changed = true;
+            }
+            bx += tf_w + 8.0;
+
+            let comp_on = self.filter.complete == Tri::Only;
+            let comp_w = ui.button_width("Complete", Some(icons::CHECK));
+            if ui.button_ex(id("fol-complete"), Rect::new(bx, y, comp_w, 34.0), "Complete", Some(icons::CHECK), if comp_on { ButtonKind::Tonal } else { ButtonKind::Secondary }, true) {
+                self.filter.complete = if comp_on { Tri::Any } else { Tri::Only };
+                self.draft_filter.complete = self.filter.complete;
+                filter_changed = true;
+            }
+            bx += comp_w + 8.0;
+
+            let unread_on = self.filter.unread_only;
+            let unread_w = ui.button_width("Unread", None);
+            if ui.button_ex(id("fol-unread"), Rect::new(bx, y, unread_w, 34.0), "Unread", None, if unread_on { ButtonKind::Tonal } else { ButtonKind::Secondary }, true) {
+                self.filter.unread_only = !unread_on;
+                self.draft_filter.unread_only = self.filter.unread_only;
+            }
+
+            let flabel = if active_n > 0 { format!("Filters · {active_n}") } else { "Filters".to_string() };
+            let fw = ui.button_width(&flabel, Some("\u{E71C}"));
+            let rw = if active_n > 0 { ui.button_width("Reset", None) } else { 0.0 };
+            if active_n > 0 && ui.button_ex(id("fol-reset"), Rect::new(x + w - rw, y, rw, 34.0), "Reset", None, ButtonKind::Ghost, true) {
+                self.reset_filter(ui);
+                filter_changed = true;
+            }
+            let fx = if active_n > 0 { x + w - rw - 8.0 - fw } else { x + w - fw };
+            if ui.button_ex(id("fol-filters-btn"), Rect::new(fx, y, fw, 34.0), &flabel, Some("\u{E71C}"), if self.filters_open || active_n > 0 { ButtonKind::Tonal } else { ButtonKind::Secondary }, true) {
+                self.filters_open = !self.filters_open;
+                if self.filters_open {
+                    self.draft_filter = self.filter.clone();
+                    self.sync_filter_inputs();
+                }
+            }
+            y += 42.0;
+
+            if self.filters_open {
+                let mut apply_now = false;
+                y += self.filter_card(ui, x, y, w, &mut apply_now) + 10.0;
+                if apply_now {
+                    self.apply_draft_filter(ui);
+                    filter_changed = true;
+                }
+            }
+            if filter_changed {
+                self.invalidate_filtered(ui);
+            }
+        }
+
+        let want_key = self.selected.as_deref().map(|fid| self.filter_key(fid)).unwrap_or_default();
+        let use_server_filtered = sel_feed.is_some() && kind.is_ao3() && self.filter.has_server_filters();
+        if use_server_filtered && self.filtered_key != want_key && !self.filtered_busy {
+            if let Some(feed) = sel_feed.clone() {
+                self.filtered_key = want_key.clone();
+                self.filtered_works.clear();
+                self.filtered_page = 0;
+                self.filtered_next = false;
+                self.filtered_total = None;
+                self.filtered_error = None;
+                self.filtered_busy = true;
+                ui.scroll_to_top(id("fol-list"));
+                out.push(BrowseAction::FeedFiltered {
+                    key: want_key.clone(),
+                    feed,
+                    filter: self.filter.clone(),
+                    page: 1,
+                });
+            }
+        }
+
         let timeline = follows.timeline(scope);
         let extra: Vec<&Blurb> = self.more.iter().filter(|m| !timeline.iter().any(|(b, _, _)| b.meta.id == m.meta.id)).collect();
         let area = Rect::new(body.x, y, body.w, (body.bottom() - y).max(0.0));
         // Only this tab's feeds' problems: AO3 being down doesn't belong under Stories.
         let checking = self.checking;
         let error = mine.iter().find_map(|f| f.error.as_ref().map(|e| format!("{}: {e}", f.feed.name)));
-        let sel_error = sel.and_then(|f| f.error.clone());
         let show_from = self.selected.is_none() && kind != FeedKind::Story;
         let (more_next, more_busy, more_page) = (self.more_next, self.more_busy, self.more_page);
-        let sel_feed = sel.map(|f| f.feed.clone()).filter(|f| f.kind.is_ao3());
+        let (filtered_next, filtered_busy, filtered_page, filtered_total) = (self.filtered_next, self.filtered_busy, self.filtered_page, self.filtered_total);
+        let filtered_error = self.filtered_error.clone();
+        let cur_filter = self.filter.clone();
+        let active_n = if kind.is_ao3() { self.filter_active_count() } else { 0 };
+        let show_pick_hint = sel_feed.is_none() && kind.is_ao3() && self.filter.has_server_filters();
+
+        let mut meta_by_id: HashMap<String, (Vec<String>, Mark)> = HashMap::with_capacity(timeline.len() + extra.len());
+        let mut raw_blurbs: Vec<Blurb> = Vec::with_capacity(timeline.len() + extra.len());
+        for (b, from, mark) in &timeline {
+            let fnames = if show_from { from.iter().map(|f| f.feed.name.clone()).collect() } else { Vec::new() };
+            meta_by_id.insert(b.meta.id.clone(), (fnames, *mark));
+            raw_blurbs.push((*b).clone());
+        }
+        for b in &extra {
+            meta_by_id.entry(b.meta.id.clone()).or_insert_with(|| (Vec::new(), Mark::None));
+            raw_blurbs.push((*b).clone());
+        }
+
+        let shown_blurbs: Vec<Blurb> = if use_server_filtered {
+            self.filtered_works
+                .iter()
+                .filter(|b| !cur_filter.unread_only || library.get_entry(&b.meta.id).is_none())
+                .cloned()
+                .collect()
+        } else if active_n > 0 && kind.is_ao3() {
+            let filtered = apply_local_feed_filter(raw_blurbs, &cur_filter);
+            if cur_filter.unread_only {
+                filtered
+                    .into_iter()
+                    .filter(|b| {
+                        let mark = meta_by_id.get(&b.meta.id).map_or(Mark::None, |m| m.1);
+                        mark != Mark::None || library.get_entry(&b.meta.id).is_none()
+                    })
+                    .collect()
+            } else {
+                filtered
+            }
+        } else {
+            raw_blurbs
+        };
+
         let mut load_more = false;
+        let mut load_more_filtered = false;
         let empty = match kind {
             FeedKind::Story => "Nothing yet. Use Refresh to look for new chapters.",
             FeedKind::Shelf => "Nothing yet. Use Refresh to load the shelf's newest books.",
+            _ if use_server_filtered => "No works match those filters on AO3.",
+            _ if active_n > 0 => "No cached works match those filters.",
             _ => "No works yet. Use Refresh to load the newest works from AO3.",
         };
         ui.scroll_area(id("fol-list"), area, |ui, view, y0| {
             let mut yy = y0 + 2.0;
-            if checking {
-                ui.spinner(x + 14.0, yy + 14.0, 7.0);
-                ui.text("Checking for new works…", &TextStyle::ui(13.5), x + 30.0, yy + 5.0, c.muted);
-                yy += 38.0;
+            if show_pick_hint {
+                ui.text(
+                    "Showing cached works sorted/filtered locally. Select one author, tag, or collection chip above to query AO3 live across all works.",
+                    &TextStyle::ui(12.5),
+                    x + 2.0,
+                    yy + 2.0,
+                    c.muted,
+                );
+                yy += 24.0;
             }
-            if let Some(e) = sel_error.as_ref().or(error.as_ref()) {
-                yy += error_box(ui, x, yy, w, "Couldn't check for new works", e) + 12.0;
+            if use_server_filtered {
+                if let Some(tot) = filtered_total {
+                    if !filtered_busy {
+                        ui.text(&format!("{} matching works on AO3", thousands(tot)), &TextStyle::ui(12.5), x + 2.0, yy + 2.0, c.muted);
+                        yy += 24.0;
+                    }
+                }
+                if filtered_busy && shown_blurbs.is_empty() {
+                    let fname = sel_feed.as_ref().map(|f| f.name.as_str()).unwrap_or("feed");
+                    ui.spinner(x + 14.0, yy + 14.0, 7.0);
+                    ui.text(&format!("Filtering {fname} on AO3…"), &TextStyle::ui(13.5), x + 30.0, yy + 5.0, c.muted);
+                    yy += 38.0;
+                }
+                if let Some(e) = &filtered_error {
+                    yy += error_box(ui, x, yy, w, "Couldn't filter this feed on AO3", e) + 12.0;
+                }
+            } else {
+                if checking {
+                    ui.spinner(x + 14.0, yy + 14.0, 7.0);
+                    ui.text("Checking for new works…", &TextStyle::ui(13.5), x + 30.0, yy + 5.0, c.muted);
+                    yy += 38.0;
+                }
+                if let Some(e) = sel_error.as_ref().or(error.as_ref()) {
+                    yy += error_box(ui, x, yy, w, "Couldn't check for new works", e) + 12.0;
+                }
             }
-            if timeline.is_empty() && !checking {
+            if shown_blurbs.is_empty() && !(checking || (use_server_filtered && filtered_busy)) {
                 ui.text(empty, &TextStyle::ui(14.0), x + 4.0, yy + 8.0, c.muted);
                 yy += 40.0;
             }
-            let items: Vec<(&Blurb, Vec<String>, Mark)> = timeline
-                .iter()
-                .map(|(b, from, mark)| (*b, if show_from { from.iter().map(|f| f.feed.name.clone()).collect() } else { Vec::new() }, *mark))
-                .chain(extra.iter().map(|b| (*b, Vec::new(), Mark::None)))
-                .collect();
-            for (b, from, mark) in &items {
+            for b in &shown_blurbs {
                 let h = if b.link.is_some() { ITEM_H } else { CARD_H };
                 let r = Rect::new(x, yy, w, h);
                 yy += h + GAP;
@@ -1105,13 +1333,25 @@ impl FollowingScreen {
                     continue;
                 }
                 let in_library = library.get_entry(&b.meta.id).is_some();
+                let (from, mark) = meta_by_id
+                    .get(&b.meta.id)
+                    .map(|(f, m)| (f.as_slice(), *m))
+                    .unwrap_or((&[][..], Mark::None));
                 if b.link.is_some() {
-                    item_card(ui, r, b, in_library, *mark, from, getting, &mut out);
+                    item_card(ui, r, b, in_library, mark, from, getting, &mut out);
                 } else {
-                    blurb_card(ui, r, b, in_library, *mark, from, follows, &mut out);
+                    blurb_card(ui, r, b, in_library, mark, from, follows, &mut out);
                 }
             }
-            if sel_feed.is_some() && !items.is_empty() && more_next {
+            if use_server_filtered && sel_feed.is_some() && !shown_blurbs.is_empty() && filtered_next {
+                if filtered_busy {
+                    ui.spinner(x + w / 2.0 - 70.0, yy + 18.0, 7.0);
+                    ui.text("Loading more filtered works…", &TextStyle::ui(13.5), x + w / 2.0 - 54.0, yy + 9.0, c.muted);
+                } else if ui.button(id("fol-fmore"), Rect::new(x + (w - 190.0) / 2.0, yy + 2.0, 190.0, 36.0), "Load more filtered") {
+                    load_more_filtered = true;
+                }
+                yy += 48.0;
+            } else if !use_server_filtered && sel_feed.is_some() && !shown_blurbs.is_empty() && more_next {
                 if more_busy {
                     ui.spinner(x + w / 2.0 - 70.0, yy + 18.0, 7.0);
                     ui.text("Loading older works…", &TextStyle::ui(13.5), x + w / 2.0 - 54.0, yy + 9.0, c.muted);
@@ -1122,13 +1362,175 @@ impl FollowingScreen {
             }
             yy + 24.0 - y0
         });
-        if load_more {
+        if load_more_filtered {
+            if let Some(feed) = sel_feed {
+                self.filtered_busy = true;
+                out.push(BrowseAction::FeedFiltered {
+                    key: want_key,
+                    feed,
+                    filter: self.filter.clone(),
+                    page: filtered_page + 1,
+                });
+            }
+        } else if load_more {
             if let Some(feed) = sel_feed {
                 self.more_busy = true;
                 out.push(BrowseAction::FeedPage(feed, more_page + 1));
             }
         }
         out
+    }
+
+    fn filter_card(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, apply_now: &mut bool) -> f32 {
+        let c = ui.c;
+        let h = 212.0;
+        let card = Rect::new(x, y, w, h);
+        ui.card(card);
+        let pad = 18.0;
+        let cw = (w - 2.0 * pad - 24.0) / 3.0;
+        let colx = |i: usize| card.x + pad + i as f32 * (cw + 12.0);
+        let label = |ui: &mut Ui, s: &str, x: f32, y: f32| {
+            ui.text(s, &TextStyle::ui(12.0).semibold(), x, y, c.muted);
+        };
+
+        let ry0 = card.y + 14.0;
+        label(ui, "Include tags", colx(0), ry0);
+        if ui.text_input(id("fol-inc"), Rect::new(colx(0), ry0 + 20.0, cw, 34.0), &mut self.draft_filter.include_tags, "e.g. Hurt/Comfort, Fluff", false).submitted {
+            *apply_now = true;
+        }
+        label(ui, "Exclude tags", colx(1), ry0);
+        if ui.text_input(id("fol-exc"), Rect::new(colx(1), ry0 + 20.0, cw, 34.0), &mut self.draft_filter.exclude_tags, "e.g. Major Character Death", false).submitted {
+            *apply_now = true;
+        }
+        label(ui, "Language code", colx(2), ry0);
+        if ui.text_input(id("fol-lang"), Rect::new(colx(2), ry0 + 20.0, cw, 34.0), &mut self.draft_filter.language, "e.g. en, es (empty = any)", false).submitted {
+            *apply_now = true;
+        }
+
+        let ry1 = ry0 + 66.0;
+        label(ui, "Rating", colx(0), ry1);
+        let mut ri = RATINGS.iter().position(|(r, _)| *r == self.draft_filter.rating).unwrap_or(0);
+        let rlabels: Vec<&str> = RATINGS.iter().map(|(_, l)| *l).collect();
+        if ui.segmented(id("fol-rating"), Rect::new(colx(0), ry1 + 20.0, cw, 32.0), &rlabels, &mut ri) {
+            self.draft_filter.rating = RATINGS[ri].0;
+        }
+        label(ui, "Completion", colx(1), ry1);
+        let mut ci = tri_index(self.draft_filter.complete);
+        if ui.segmented(id("fol-comp-seg"), Rect::new(colx(1), ry1 + 20.0, cw, 32.0), &["Any", "Complete", "In progress"], &mut ci) {
+            self.draft_filter.complete = TRI[ci];
+        }
+        label(ui, "Word count", colx(2), ry1);
+        let half = (cw - 24.0) / 2.0;
+        if ui.text_input(id("fol-wmin"), Rect::new(colx(2), ry1 + 20.0, half, 34.0), &mut self.filter_words_min, "Min", false).submitted {
+            *apply_now = true;
+        }
+        ui.text_in("to", &TextStyle::ui(13.0), Rect::new(colx(2) + half, ry1 + 20.0, 24.0, 34.0), Align::Center, c.muted);
+        if ui.text_input(id("fol-wmax"), Rect::new(colx(2) + half + 24.0, ry1 + 20.0, half, 34.0), &mut self.filter_words_max, "Max", false).submitted {
+            *apply_now = true;
+        }
+
+        let ry2 = ry1 + 68.0;
+        label(ui, "Min kudos", colx(0), ry2);
+        if ui.text_input(id("fol-kmin"), Rect::new(colx(0) + 74.0, ry2 - 4.0, (cw - 74.0).max(90.0), 34.0), &mut self.filter_kudos_min, "e.g. 500", false).submitted {
+            *apply_now = true;
+        }
+        ui.toggle(id("fol-unread-tog"), colx(1), ry2 + 4.0, &mut self.draft_filter.unread_only);
+        ui.text("Unread only", &TextStyle::ui(13.5), colx(1) + 50.0, ry2 + 4.0, c.text);
+
+        let aw = ui.button_width("Apply filters", Some(icons::CHECK));
+        if ui.button_ex(id("fol-apply"), Rect::new(card.right() - pad - aw, ry2 - 4.0, aw, 34.0), "Apply filters", Some(icons::CHECK), ButtonKind::Primary, true) {
+            *apply_now = true;
+        }
+        let clw = ui.button_width("Clear", None);
+        if ui.button_ex(id("fol-clear"), Rect::new(card.right() - pad - aw - 8.0 - clw, ry2 - 4.0, clw, 34.0), "Clear", None, ButtonKind::Ghost, true) {
+            self.draft_filter = FeedFilter::default();
+            self.filter_words_min.clear();
+            self.filter_words_max.clear();
+            self.filter_kudos_min.clear();
+        }
+        h
+    }
+
+    fn filter_key(&self, fid: &str) -> String {
+        let f = &self.filter;
+        format!(
+            "{fid}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            f.sort, f.complete, f.rating, f.timeframe, f.words_min, f.words_max, f.kudos_min, f.include_tags, f.exclude_tags, f.language
+        )
+    }
+
+    fn filter_active_count(&self) -> usize {
+        let f = &self.filter;
+        (!matches!(f.sort, SortBy::BestMatch | SortBy::Updated)) as usize
+            + f.unread_only as usize
+            + (f.complete != Tri::Any) as usize
+            + f.rating.is_some() as usize
+            + (!f.timeframe.trim().is_empty()) as usize
+            + (f.words_min.is_some() || f.words_max.is_some()) as usize
+            + f.kudos_min.is_some() as usize
+            + (!f.include_tags.trim().is_empty()) as usize
+            + (!f.exclude_tags.trim().is_empty()) as usize
+            + (!f.language.trim().is_empty()) as usize
+    }
+
+    fn sync_filter_inputs(&mut self) {
+        self.filter_words_min = self.draft_filter.words_min.map(|n| n.to_string()).unwrap_or_default();
+        self.filter_words_max = self.draft_filter.words_max.map(|n| n.to_string()).unwrap_or_default();
+        self.filter_kudos_min = self.draft_filter.kudos_min.map(|n| n.to_string()).unwrap_or_default();
+    }
+
+    fn apply_draft_filter(&mut self, ui: &mut Ui) {
+        self.draft_filter.words_min = self.filter_words_min.trim().replace(',', "").parse().ok();
+        self.draft_filter.words_max = self.filter_words_max.trim().replace(',', "").parse().ok();
+        self.draft_filter.kudos_min = self.filter_kudos_min.trim().replace(',', "").parse().ok();
+        self.filter = self.draft_filter.clone();
+        self.filters_open = false;
+        self.invalidate_filtered(ui);
+    }
+
+    fn reset_filter(&mut self, ui: &mut Ui) {
+        self.filter = FeedFilter::default();
+        self.draft_filter = FeedFilter::default();
+        self.filter_words_min.clear();
+        self.filter_words_max.clear();
+        self.filter_kudos_min.clear();
+        self.filters_open = false;
+        self.invalidate_filtered(ui);
+    }
+
+    fn invalidate_filtered(&mut self, ui: &mut Ui) {
+        self.filtered_key.clear();
+        self.filtered_works.clear();
+        self.filtered_page = 0;
+        self.filtered_next = false;
+        self.filtered_total = None;
+        self.filtered_error = None;
+        self.filtered_busy = false;
+        ui.scroll_to_top(id("fol-list"));
+    }
+
+    pub fn on_filtered_loaded(&mut self, key: String, page: u32, result: Result<Listing, String>) {
+        if self.filtered_key != key {
+            return;
+        }
+        self.filtered_busy = false;
+        match result {
+            Ok(l) => {
+                if page <= 1 {
+                    self.filtered_works.clear();
+                }
+                for w in l.works {
+                    if !self.filtered_works.iter().any(|x| x.meta.id == w.meta.id) {
+                        self.filtered_works.push(w);
+                    }
+                }
+                self.filtered_page = l.page;
+                self.filtered_next = l.has_next;
+                self.filtered_total = l.total;
+                self.filtered_error = None;
+            }
+            Err(e) => self.filtered_error = Some(e),
+        }
     }
 
     /// The card for following something of `kind`. Returns its height.
@@ -1218,7 +1620,7 @@ impl FollowingScreen {
         self.more.clear();
         self.more_page = 1;
         self.more_next = true;
-        ui.scroll_to_top(id("fol-list"));
+        self.invalidate_filtered(ui);
     }
 
     /// Shows the tab for a kind of feed (e.g. after following one), with `feed` on its own.
@@ -1241,8 +1643,10 @@ impl FollowingScreen {
         }
     }
 
-    /// Leaving the screen allows another automatic check on the next visit.
-    pub fn left(&mut self) {
+    /// Leaving the screen allows another automatic check on the next visit,
+    /// and returns tabs whose unread counts were seen so the caller can clear their badges.
+    pub fn left(&mut self) -> Vec<FeedKind> {
         self.auto_checked = false;
+        std::mem::take(&mut self.visited_kinds)
     }
 }

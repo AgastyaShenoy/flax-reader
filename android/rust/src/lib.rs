@@ -7,15 +7,16 @@
 //! they do not hold the state lock while waiting on AO3.
 
 use ao3reader::ao3::client::Ao3Client;
-use ao3reader::ao3::models::{Bookmark, Category, Highlight, LibraryEntry, ReadingProgress, ShelfStatus, UserSession, Work, WorkMeta};
+use ao3reader::ao3::models::{Bookmark, Category, Highlight, LibraryEntry, ReadingProgress, SeriesInfo, ShelfStatus, UserSession, Work, WorkMeta, WorkRating, WorkStats};
 use ao3reader::reader::pace::PaceTracker;
 use ao3reader::reader::rich_text::{image_source, is_landmark, paragraph_display, parse_inline, table_cells, with_word_starts, word_count, ParagraphKind, RichText};
 use ao3reader::reader::theme::{ReaderThemeType, Rgb};
-use ao3reader::storage::config::AppConfig;
-use ao3reader::ao3::search::{Blurb, Feed, FeedKind, Listing, SearchQuery};
+use ao3reader::storage::config::{AppConfig, SavedSearch};
+use ao3reader::ao3::search::{Blurb, Feed, FeedFilter, FeedKind, Listing, SearchQuery};
 use ao3reader::storage::export::WorkExporter;
 use ao3reader::storage::follows::{FollowStore, Mark, Scope, STALE_MINUTES};
 use ao3reader::storage::library::LibraryManager;
+use ao3reader::storage::sync;
 use ao3reader::sources::opds::{Feed as Catalogue, Search};
 use ao3reader::sources::{Catalog, CatalogClient};
 use serde_json::{json, Value};
@@ -93,6 +94,7 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static LAN_HOST: Mutex<Option<sync::LanSyncHost>> = Mutex::new(None);
 
 /// The PDF open in the reader: the desktop's render threads, drawing the tiles the page view asks
 /// for. Kept apart from the state so pages render without holding its lock.
@@ -314,11 +316,82 @@ fn meta_json(m: &ao3reader::ao3::models::WorkMeta) -> Value {
         "published": m.stats.published_date,
         "complete": m.is_complete,
         "restricted": m.is_restricted,
+        "series": m.series.iter().map(|s| json!({
+            "id": s.id,
+            "name": s.name,
+            "part": s.part,
+            "previous_work_id": s.previous_work_id,
+            "next_work_id": s.next_work_id,
+        })).collect::<Vec<_>>(),
         // From AO3 (ratings, kudos and "complete" apply) rather than a book from a file.
         "ao3": m.is_ao3(),
         // A PDF, drawn page by page: its page count.
         "pdf_pages": m.pdf_pages,
     })
+}
+
+fn work_meta_from_json(v: &Value, id: &str) -> WorkMeta {
+    let str_arr = |k: &str| -> Vec<String> {
+        v.get(k)
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let categories = v
+        .get("categories")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.get("name").and_then(Value::as_str).or_else(|| c.as_str()))
+                .map(Category::from_str_loose)
+                .collect()
+        })
+        .unwrap_or_default();
+    let series = v
+        .get("series")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|s| SeriesInfo {
+                    id: s.get("id").and_then(Value::as_str).map(str::to_string),
+                    name: s.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    part: s.get("part").and_then(Value::as_u64).unwrap_or(1) as u32,
+                    previous_work_id: s.get("previous_work_id").and_then(Value::as_str).map(str::to_string),
+                    next_work_id: s.get("next_work_id").and_then(Value::as_str).map(str::to_string),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    WorkMeta {
+        id: id.to_string(),
+        title: v.get("title").and_then(Value::as_str).unwrap_or("Untitled").to_string(),
+        authors: str_arr("authors"),
+        summary_html: String::new(),
+        summary_text: v.get("summary").and_then(Value::as_str).unwrap_or_default().to_string(),
+        rating: WorkRating::from_str_loose(v.get("rating").and_then(Value::as_str).unwrap_or_default()),
+        warnings: str_arr("warnings"),
+        categories,
+        fandoms: str_arr("fandoms"),
+        relationships: str_arr("relationships"),
+        characters: str_arr("characters"),
+        freeform_tags: str_arr("tags"),
+        language: v.get("language").and_then(Value::as_str).unwrap_or("English").to_string(),
+        series,
+        stats: WorkStats {
+            published_date: v.get("published").and_then(Value::as_str).unwrap_or_default().to_string(),
+            completed_date: None,
+            words: v.get("words").and_then(Value::as_u64).unwrap_or(0) as usize,
+            chapters_published: v.get("chapters").and_then(Value::as_u64).unwrap_or(1) as u32,
+            chapters_total: v.get("chapters_total").and_then(Value::as_u64).map(|n| n as u32),
+            comments: v.get("comments").and_then(Value::as_u64).unwrap_or(0),
+            kudos: v.get("kudos").and_then(Value::as_u64).unwrap_or(0),
+            bookmarks: v.get("bookmarks").and_then(Value::as_u64).unwrap_or(0),
+            hits: v.get("hits").and_then(Value::as_u64).unwrap_or(0),
+        },
+        is_restricted: v.get("restricted").and_then(Value::as_bool).unwrap_or(false),
+        is_complete: v.get("complete").and_then(Value::as_bool).unwrap_or(false),
+        pdf_pages: None,
+    }
 }
 
 fn shelf_name(s: ShelfStatus) -> &'static str {
@@ -330,7 +403,9 @@ fn shelf_name(s: ShelfStatus) -> &'static str {
     }
 }
 
-fn entry_json(e: &LibraryEntry) -> Value {
+fn entry_json(e: &LibraryEntry, lib: &LibraryManager, follows: &FollowStore) -> Value {
+    let remote = lib.remote_chapters(&e.meta.id);
+    let follow_updated = follows.list().iter().any(|f| f.mark(&e.meta.id) == Mark::Updated);
     json!({
         "meta": meta_json(&e.meta),
         "shelf": shelf_name(e.shelf),
@@ -343,6 +418,10 @@ fn entry_json(e: &LibraryEntry) -> Value {
         "added": e.downloaded_at.timestamp(),
         // False for works brought in from a list on a site: opening one downloads it.
         "downloaded": e.local_file_exists,
+        "personal_notes": e.personal_notes,
+        "kudosed": lib.has_kudosed(&e.meta.id),
+        "remote_chapters": remote,
+        "updated_mark": remote.is_some() || follow_updated,
     })
 }
 
@@ -351,7 +430,20 @@ fn blurb_json(b: &Blurb, lib: &LibraryManager) -> Value {
     v["updated"] = json!(b.updated);
     v["comments"] = json!(b.meta.stats.comments);
     v["language"] = json!(b.meta.language);
-    v["in_library"] = json!(lib.get_entry(&b.meta.id).is_some());
+    v["kudosed"] = json!(lib.has_kudosed(&b.meta.id));
+    if let Some(e) = lib.get_entry(&b.meta.id) {
+        v["in_library"] = json!(true);
+        v["progress_pct"] = json!(e.progress.percentage);
+        v["completed"] = json!(e.progress.completed);
+        v["shelf"] = json!(shelf_name(e.shelf));
+        v["personal_notes"] = json!(e.personal_notes);
+    } else {
+        v["in_library"] = json!(false);
+    }
+    if b.meta.stats.hits > 0 {
+        let ratio = ((b.meta.stats.kudos as f64) * 100.0 / (b.meta.stats.hits as f64) * 10.0).round() / 10.0;
+        v["kudos_ratio"] = json!(ratio);
+    }
     // What a story or a catalogue's book leads to (none for AO3 works).
     v["link"] = serde_json::to_value(&b.link).unwrap_or(Value::Null);
     v
@@ -525,6 +617,118 @@ fn session_json(s: &UserSession) -> Value {
     json!({ "signed_in": signed_in(s), "stale": s.is_logged_in && !signed_in(s), "username": s.username })
 }
 
+fn sync_status_json(s: &State) -> Value {
+    let (lan_running, lan_pairing_open, lan_port, lan_pin, lan_last_event) = LAN_HOST
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().filter(|h| h.is_running()).map(|h| {
+                let ev = h.last_event.lock().map(|x| x.clone()).unwrap_or_default();
+                let pin = if h.pairing_open { Some(h.pin.clone()) } else { None };
+                (true, h.pairing_open, Some(h.port), pin, ev)
+            })
+        })
+        .unwrap_or((false, false, None, None, String::new()));
+    let sc = &s.config.sync;
+    let paired_peers: Vec<Value> = sc
+        .paired_peers
+        .iter()
+        .map(|p| {
+            json!({
+                "device_id": p.device_id,
+                "device_name": p.device_name,
+                "last_addr": p.last_addr,
+                "last_synced": p.last_synced.map(|d| d.timestamp()),
+            })
+        })
+        .collect();
+    json!({
+        "device_id": sc.device_id,
+        "device_name": sc.device_name,
+        "include_settings": sc.include_settings,
+        "include_books_lan": sc.include_books_lan,
+        "lan_auto_sync": sc.lan_auto_sync,
+        "webdav_url": sc.webdav_url,
+        "webdav_user": sc.webdav_user,
+        "has_webdav_pass": !sc.webdav_pass.is_empty(),
+        "webdav_auto_sync": sc.webdav_auto_sync,
+        "last_synced": sc.last_synced.map(|d| d.timestamp()),
+        "last_sync_summary": sc.last_sync_summary,
+        "lan_running": lan_running,
+        "lan_pairing_open": lan_pairing_open,
+        "lan_port": lan_port,
+        "lan_pin": lan_pin,
+        "lan_last_event": lan_last_event,
+        "paired_peers": paired_peers,
+    })
+}
+
+fn lan_sync_with_secret(
+    addr: &str,
+    my_id: &str,
+    secret: &[u8; 32],
+    peer_id_hint: Option<&str>,
+    include_books_override: Option<bool>,
+) -> Result<sync::SyncReport, String> {
+    let (include_settings, include_books, local_payload) = with_state(|s| {
+        let inc_s = s.config.sync.include_settings;
+        let inc_b = include_books_override.unwrap_or(s.config.sync.include_books_lan);
+        Ok((inc_s, inc_b, sync::build_payload(&s.config, &s.library, &s.follows, inc_s)))
+    })?;
+    let peer_merged = sync::lan_exchange(addr, my_id, secret, &local_payload)?;
+    let mut report = with_state(|s| {
+        let r = sync::merge_payload(&peer_merged, &mut s.config, &mut s.library, &mut s.follows, include_settings)?;
+        let pid = peer_id_hint
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&peer_merged.device_id);
+        if let Some(p) = s.config.sync.paired_peers.iter_mut().find(|p| p.device_id == pid) {
+            p.last_addr = addr.to_string();
+            p.last_synced = Some(chrono::Utc::now());
+            if !peer_merged.device_name.trim().is_empty() {
+                p.device_name = peer_merged.device_name.clone();
+            }
+            let _ = s.config.save();
+        }
+        Ok(r)
+    })?;
+    if include_books {
+        if let Ok(peer_books) = sync::lan_list_books(addr, my_id, secret) {
+            let (to_download, to_upload) = with_state(|s| {
+                let mine: std::collections::HashSet<String> = sync::local_book_ids(&s.library).into_iter().collect();
+                let dl: Vec<String> = peer_books
+                    .iter()
+                    .filter(|id| !mine.contains(*id) && s.library.get_entry(id).is_some_and(|e| !e.local_file_exists))
+                    .cloned()
+                    .collect();
+                let ul: Vec<String> = mine.into_iter().filter(|id| !peer_books.contains(id)).collect();
+                Ok((dl, ul))
+            })?;
+            for id in to_download {
+                if let Ok(bundle) = sync::lan_fetch_book(addr, my_id, secret, &id) {
+                    if with_state(|s| sync::import_book_bundle(&mut s.library, bundle)).is_ok() {
+                        report.books_copied += 1;
+                    }
+                }
+            }
+            for id in to_upload {
+                if let Ok(bundle) = with_state(|s| sync::export_book_bundle(&s.library, &id)) {
+                    if sync::lan_push_book(addr, my_id, secret, &id, &bundle).is_ok() {
+                        report.books_copied += 1;
+                    }
+                }
+            }
+            if report.books_copied > 0 {
+                report.refresh_summary();
+                with_state(|s| {
+                    s.config.sync.last_sync_summary = report.summary.clone();
+                    s.config.save()
+                })?;
+            }
+        }
+    }
+    Ok(report)
+}
+
 pub fn handle(method: &str, arg: &str) -> String {
     let a: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
     let res = dispatch(method, &a);
@@ -539,8 +743,9 @@ fn dispatch(method: &str, a: &Value) -> R {
         "init" => {
             let dir = arg_str(a, "dir")?;
             // The core resolves its data folder from this variable (set before any file access).
-            std::env::set_var("AO3READER_DATA_DIR", dir);
-            let config = AppConfig::load();
+            unsafe { std::env::set_var("AO3READER_DATA_DIR", dir); }
+            let mut config = AppConfig::load();
+            sync::ensure_device_id(&mut config);
             let client = Ao3Client::new(Some(&config.session));
             let library = LibraryManager::new();
             let mut guard = STATE.lock().map_err(|_| "state poisoned")?;
@@ -558,10 +763,14 @@ fn dispatch(method: &str, a: &Value) -> R {
             // only by reading (or `speed.reset`).
             cfg.session = s.config.session.clone();
             cfg.reading_speed = s.config.reading_speed;
-            // Catalogues and forum sign-ins change through their own calls; the screen's copy of
-            // the settings may be older than them.
+            // Catalogues, forum sign-ins, and sync settings change through their own calls; the
+            // screen's copy of the settings may be older than them.
             cfg.catalogs = s.config.catalogs.clone();
             cfg.forum_accounts = s.config.forum_accounts.clone();
+            cfg.sync = s.config.sync.clone();
+            cfg.muted = s.config.muted.clone();
+            cfg.saved_searches = s.config.saved_searches.clone();
+            cfg.deleted_saved_searches = s.config.deleted_saved_searches.clone();
             s.config = cfg;
             s.config.save()?;
             Ok(Value::Null)
@@ -579,7 +788,7 @@ fn dispatch(method: &str, a: &Value) -> R {
         "library" => with_state(|s| {
             let mut list: Vec<&LibraryEntry> = s.library.entries().values().collect();
             list.sort_by(|x, y| y.progress.last_read.cmp(&x.progress.last_read));
-            Ok(Value::Array(list.into_iter().map(entry_json).collect()))
+            Ok(Value::Array(list.into_iter().map(|e| entry_json(e, &s.library, &s.follows)).collect()))
         }),
         "library.favorite" => with_state(|s| {
             s.library.toggle_favorite(arg_str(a, "id")?);
@@ -646,6 +855,11 @@ fn dispatch(method: &str, a: &Value) -> R {
                 "position": entry.filter(|e| !e.progress.completed).map_or(0.0, |e| e.progress.position),
                 "bookmarks": bookmarks_json(entry),
                 "highlights": highlights_json(entry),
+                "kudosed": s.library.has_kudosed(id),
+                "personal_notes": entry.map_or("", |e| e.personal_notes.as_str()),
+                "shelf": entry.map_or("reading", |e| shelf_name(e.shelf)),
+                "favorite": entry.is_some_and(|e| e.is_favorite),
+                "remote_chapters": s.library.remote_chapters(id),
             });
             s.library.mark_opened(&work.meta.id);
             s.words = (0..work.chapters.len()).map(|i| paragraph_words(&work, i)).collect();
@@ -733,11 +947,23 @@ fn dispatch(method: &str, a: &Value) -> R {
             // Every move through the work teaches the reading speed (jumps and pauses are ignored).
             let total: usize = s.words.iter().flatten().sum();
             let read = total.saturating_sub(left_work) as f64;
+            let ch_words: usize = s.words.get(ch).map_or(0, |v| v.iter().sum());
+            let ch_read = ch_words.saturating_sub(left_ch);
             let t = s.started.elapsed().as_secs_f64();
             if s.pace.observe(t, read, &mut s.config.reading_speed) {
                 s.config.save()?;
             }
-            Ok(json!({ "percentage": pct, "words_left": left_work, "chapter_words_left": left_ch, "wpm": s.config.wpm() }))
+            Ok(json!({
+                "percentage": pct,
+                "words_left": left_work,
+                "words_read": read as usize,
+                "total_words": total,
+                "chapter_words": ch_words,
+                "chapter_words_read": ch_read,
+                "chapter_words_left": left_ch,
+                "wpm": s.config.wpm(),
+                "wpm_measured": s.config.reading_speed.wpm(),
+            }))
         }),
         "progress.save" => with_state(|s| {
             let work = s.work.as_ref().ok_or("no work open")?;
@@ -878,6 +1104,37 @@ fn dispatch(method: &str, a: &Value) -> R {
             let client = with_state(|s| Ok(s.client.clone()))?;
             let listing = client.feed(&feed, page)?;
             with_state(|s| Ok(listing_json(&listing, &s.library)))
+        }
+        "ao3.feed.filtered" => {
+            let feed = Feed::parse(arg_str(a, "name")?, feed_kind(a)).ok_or("Enter a name or an AO3 link.")?;
+            let filter: FeedFilter = serde_json::from_value(a.get("filter").cloned().unwrap_or(Value::Null)).unwrap_or_default();
+            let page = a.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let client = with_state(|s| Ok(s.client.clone()))?;
+            let listing = client.feed_filtered(&feed, &filter, page)?;
+            with_state(|s| Ok(listing_json(&listing, &s.library)))
+        }
+        "ao3.series" => {
+            let id = arg_str(a, "id")?.trim().to_string();
+            let page = a.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let client = with_state(|s| Ok(s.client.clone()))?;
+            let sp = client.series(&id, page)?;
+            with_state(|s| {
+                Ok(json!({
+                    "id": sp.id,
+                    "title": sp.title,
+                    "creators": sp.creators,
+                    "description": sp.description,
+                    "notes": sp.notes,
+                    "words": sp.words,
+                    "work_count": sp.work_count,
+                    "complete": sp.is_complete,
+                    "bookmarks": sp.bookmarks,
+                    "works": sp.listing.works.iter().map(|b| blurb_json(b, &s.library)).collect::<Vec<_>>(),
+                    "total": sp.listing.total,
+                    "page": sp.listing.page,
+                    "has_next": sp.listing.has_next,
+                }))
+            })
         }
         "follows" => with_state(|s| Ok(follows_json(s))),
         "follows.add" => with_state(|s| {
@@ -1252,7 +1509,224 @@ fn dispatch(method: &str, a: &Value) -> R {
         "kudos" => {
             let id = arg_str(a, "id")?.to_string();
             let client = with_state(|s| Ok(s.client.clone()))?;
-            Ok(json!(client.leave_kudos(&id)?))
+            let msg = client.leave_kudos(&id)?;
+            with_state(|s| {
+                s.library.record_kudos(&id);
+                Ok(())
+            })?;
+            Ok(json!(msg))
+        }
+        "update.check" => {
+            let ver = a.get("version").and_then(Value::as_str).unwrap_or(ao3reader::updater::CURRENT_VERSION);
+            match ao3reader::updater::check_for_updates_for(ver, &[".apk"])? {
+                Some(info) => Ok(json!({
+                    "latest_version": info.latest_version,
+                    "current_version": info.current_version,
+                    "release_name": info.release_name,
+                    "release_notes": info.release_notes,
+                    "release_url": info.release_url,
+                    "download_url": info.direct_download_url,
+                    "published_date": info.published_date,
+                })),
+                None => Ok(Value::Null),
+            }
+        }
+        "work.note.set" => with_state(|s| {
+            let id = arg_str(a, "id")?;
+            let note = a.get("note").and_then(Value::as_str).unwrap_or_default().to_string();
+            if !s.library.set_personal_note(id, note) {
+                return Err("Work is not in your library yet.".into());
+            }
+            Ok(Value::Null)
+        }),
+        "work.mark_later" => {
+            let id = arg_str(a, "id")?.to_string();
+            let write_ao3 = a.get("write_ao3").and_then(Value::as_bool).unwrap_or(false);
+            let meta_val = a.get("meta").cloned();
+            let (client, is_signed_in) = with_state(|s| Ok((s.client.clone(), signed_in(&s.config.session))))?;
+            let meta = with_state(|s| {
+                if let Some(e) = s.library.get_entry(&id) {
+                    Ok(e.meta.clone())
+                } else if let Some(v) = meta_val.as_ref().filter(|v| v.is_object()) {
+                    Ok(work_meta_from_json(v, &id))
+                } else {
+                    Ok(WorkMeta { id: id.clone(), ..Default::default() })
+                }
+            })?;
+            with_state(|s| {
+                s.library.ensure_entry(&meta, Some(ShelfStatus::MarkedForLater), None, None, None);
+                Ok(())
+            })?;
+            let ao3_res = if write_ao3 && is_signed_in && meta.is_ao3() {
+                Some(client.mark_for_later(&id))
+            } else {
+                None
+            };
+            match ao3_res {
+                Some(Ok(_)) => Ok(json!({ "local": true, "ao3": true, "message": "Marked for Later locally & on AO3." })),
+                Some(Err(err)) => Ok(json!({ "local": true, "ao3": false, "ao3_error": err, "message": format!("Saved to For later locally (AO3 sync failed: {err})") })),
+                None => Ok(json!({ "local": true, "ao3": false, "message": "Added to For later (syncs across devices)." })),
+            }
+        }
+        "work.bookmark" => {
+            let id = arg_str(a, "id")?.to_string();
+            let notes = a.get("notes").and_then(Value::as_str).unwrap_or_default().to_string();
+            let tags = a.get("tags").and_then(Value::as_str).unwrap_or_default().to_string();
+            let private = a.get("private").and_then(Value::as_bool).unwrap_or(false);
+            let rec = a.get("rec").and_then(Value::as_bool).unwrap_or(false);
+            let write_ao3 = a.get("write_ao3").and_then(Value::as_bool).unwrap_or(false);
+            let meta_val = a.get("meta").cloned();
+            let (client, is_signed_in) = with_state(|s| Ok((s.client.clone(), signed_in(&s.config.session))))?;
+            let meta = with_state(|s| {
+                if let Some(e) = s.library.get_entry(&id) {
+                    Ok(e.meta.clone())
+                } else if let Some(v) = meta_val.as_ref().filter(|v| v.is_object()) {
+                    Ok(work_meta_from_json(v, &id))
+                } else {
+                    Ok(WorkMeta { id: id.clone(), ..Default::default() })
+                }
+            })?;
+            with_state(|s| {
+                let note_opt = if notes.trim().is_empty() { None } else { Some(notes.as_str()) };
+                s.library.ensure_entry(&meta, None, Some(true), Some("AO3 bookmarks"), note_opt);
+                Ok(())
+            })?;
+            let ao3_res = if write_ao3 && is_signed_in && meta.is_ao3() {
+                Some(client.bookmark_work(&id, &notes, &tags, private, rec))
+            } else {
+                None
+            };
+            match ao3_res {
+                Some(Ok(msg)) => Ok(json!({ "local": true, "ao3": true, "message": format!("Saved locally & {msg}") })),
+                Some(Err(err)) => Ok(json!({ "local": true, "ao3": false, "ao3_error": err, "message": format!("Saved bookmark locally (AO3 sync failed: {err})") })),
+                None => Ok(json!({ "local": true, "ao3": false, "message": "Saved to Favorites & “AO3 bookmarks” locally (syncs across devices)." })),
+            }
+        }
+        "mutes.get" => with_state(|s| serde_json::to_value(&s.config.muted).map_err(|e| e.to_string())),
+        "mutes.add" => with_state(|s| {
+            let kind = a.get("kind").and_then(Value::as_str).unwrap_or("tag");
+            let value = arg_str(a, "value")?;
+            s.config.muted.add(kind, value);
+            s.config.save()?;
+            serde_json::to_value(&s.config.muted).map_err(|e| e.to_string())
+        }),
+        "mutes.remove" => with_state(|s| {
+            let kind = a.get("kind").and_then(Value::as_str).unwrap_or("tag");
+            let value = arg_str(a, "value")?;
+            s.config.muted.remove(kind, value);
+            s.config.save()?;
+            serde_json::to_value(&s.config.muted).map_err(|e| e.to_string())
+        }),
+        "saved_searches.list" => with_state(|s| serde_json::to_value(&s.config.saved_searches).map_err(|e| e.to_string())),
+        "saved_searches.save" => with_state(|s| {
+            let name = arg_str(a, "name")?.trim().to_string();
+            if name.is_empty() {
+                return Err("Enter a name for this saved search.".into());
+            }
+            let query: SearchQuery = serde_json::from_value(a.get("query").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?;
+            let now = chrono::Utc::now();
+            let id = a
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("ss_{}", now.timestamp_millis()));
+            s.config.deleted_saved_searches.remove(&id);
+            let item = SavedSearch { id: id.clone(), name, query, created_at: now };
+            if let Some(existing) = s.config.saved_searches.iter_mut().find(|x| x.id == id) {
+                *existing = item.clone();
+            } else {
+                s.config.saved_searches.insert(0, item.clone());
+            }
+            s.config.save()?;
+            serde_json::to_value(item).map_err(|e| e.to_string())
+        }),
+        "saved_searches.delete" => with_state(|s| {
+            let id = arg_str(a, "id")?;
+            s.config.saved_searches.retain(|x| x.id != id);
+            s.config.deleted_saved_searches.insert(id.to_string(), chrono::Utc::now());
+            s.config.save()?;
+            Ok(Value::Null)
+        }),
+        "history.get" => with_state(|s| {
+            let stats = s.library.reading_stats();
+            let mut items: Vec<Value> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for id in &s.library.data().recent_history {
+                if let Some(e) = s.library.get_entry(id) {
+                    if seen.insert(id.clone()) {
+                        items.push(entry_json(e, &s.library, &s.follows));
+                    }
+                }
+            }
+            // Also include any library entries not yet in recent_history, ordered by last_read desc.
+            let mut rest: Vec<&LibraryEntry> = s
+                .library
+                .entries()
+                .iter()
+                .filter(|(id, _)| !seen.contains(*id))
+                .map(|(_, e)| e)
+                .collect();
+            rest.sort_by(|x, y| y.progress.last_read.cmp(&x.progress.last_read));
+            for e in rest {
+                items.push(entry_json(e, &s.library, &s.follows));
+            }
+            let kudosed_ids: Vec<String> = s.library.data().kudosed_works.keys().cloned().collect();
+            Ok(json!({
+                "stats": stats,
+                "items": items,
+                "kudosed_ids": kudosed_ids,
+            }))
+        }),
+        "history.clear" => with_state(|s| {
+            s.library.clear_history();
+            Ok(Value::Null)
+        }),
+        "library.check_updates" => {
+            let (client, targets): (Ao3Client, Vec<(String, String, u32)>) = with_state(|s| {
+                let mut list: Vec<(String, String, u32)> = s
+                    .library
+                    .entries()
+                    .iter()
+                    .filter(|(_, e)| e.local_file_exists && !e.meta.is_complete && e.meta.is_ao3())
+                    .map(|(id, e)| (id.clone(), e.meta.title.clone(), e.meta.stats.chapters_published))
+                    .collect();
+                list.truncate(15);
+                Ok((s.client.clone(), list))
+            })?;
+            let mut updated = Vec::new();
+            let mut checked = 0usize;
+            let mut error: Option<String> = None;
+            for (i, (id, title, local_ch)) in targets.into_iter().enumerate() {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(900));
+                }
+                match client.work_meta(&id) {
+                    Ok(meta) => {
+                        checked += 1;
+                        if meta.stats.chapters_published > local_ch {
+                            let rem_ch = meta.stats.chapters_published;
+                            with_state(|s| {
+                                s.library.set_remote_chapters(&id, rem_ch);
+                                Ok(())
+                            })?;
+                            updated.push(json!({
+                                "id": id,
+                                "title": title,
+                                "local_chapters": local_ch,
+                                "remote_chapters": rem_ch,
+                            }));
+                        }
+                    }
+                    Err(e) => {
+                        if e.contains("429") {
+                            error = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(json!({ "checked": checked, "updated": updated, "error": error }))
         }
         "login" => {
             let (user, pass) = (arg_str(a, "user")?.to_string(), arg_str(a, "pass")?.to_string());
@@ -1266,13 +1740,13 @@ fn dispatch(method: &str, a: &Value) -> R {
         }
         "cookie" => {
             let value = arg_str(a, "value")?.trim().to_string();
-            let client = with_state(|s| {
-                s.client.set_cookie("_otw_remember_me", &value);
-                Ok(s.client.clone())
+            let (client, (session_cookie, remember_token)) = with_state(|s| {
+                let pair = s.client.apply_cookie_input(&value);
+                Ok((s.client.clone(), pair))
             })?;
             match client.current_user() {
                 Ok(Some(name)) => with_state(|s| {
-                    s.config.session = UserSession { username: Some(name), session_cookie: None, remember_token: Some(value), is_logged_in: true };
+                    s.config.session = UserSession { username: Some(name), session_cookie, remember_token, is_logged_in: true };
                     s.config.save()?;
                     Ok(session_json(&s.config.session))
                 }),
@@ -1287,6 +1761,228 @@ fn dispatch(method: &str, a: &Value) -> R {
                     }
                 }
             }
+        }
+        "sync.status" => with_state(|s| Ok(sync_status_json(s))),
+        "sync.config.set" => with_state(|s| {
+            let sc = &mut s.config.sync;
+            if let Some(v) = a.get("device_name").and_then(Value::as_str) {
+                let name = v.trim();
+                if !name.is_empty() {
+                    sc.device_name = name.to_string();
+                }
+            }
+            if let Some(v) = a.get("include_settings").and_then(Value::as_bool) {
+                sc.include_settings = v;
+            }
+            if let Some(v) = a.get("include_books_lan").and_then(Value::as_bool) {
+                sc.include_books_lan = v;
+            }
+            if let Some(v) = a.get("lan_auto_sync").and_then(Value::as_bool) {
+                sc.lan_auto_sync = v;
+            }
+            if let Some(v) = a.get("webdav_url").and_then(Value::as_str) {
+                sc.webdav_url = v.trim().to_string();
+            }
+            if let Some(v) = a.get("webdav_user").and_then(Value::as_str) {
+                sc.webdav_user = v.trim().to_string();
+            }
+            if let Some(v) = a.get("webdav_pass").and_then(Value::as_str) {
+                sc.webdav_pass = v.to_string();
+            }
+            if let Some(v) = a.get("webdav_auto_sync").and_then(Value::as_bool) {
+                sc.webdav_auto_sync = v;
+            }
+            s.config.save()?;
+            Ok(sync_status_json(s))
+        }),
+        "sync.export" => with_state(|s| {
+            let path = arg_str(a, "path")?;
+            let payload = sync::build_payload(&s.config, &s.library, &s.follows, s.config.sync.include_settings);
+            let gz = sync::encode_gzip(&payload)?;
+            std::fs::write(path, &gz).map_err(|e| format!("Couldn't save sync file: {e}"))?;
+            Ok(json!({
+                "works": payload.entries.len(),
+                "collections": payload.collections.len(),
+                "follows": payload.follows.len(),
+                "bytes": gz.len(),
+            }))
+        }),
+        "sync.import" => with_state(|s| {
+            let path = arg_str(a, "path")?;
+            let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read sync file: {e}"))?;
+            let payload = sync::decode_bytes(&bytes)?;
+            let apply_settings = s.config.sync.include_settings;
+            let report = sync::merge_payload(&payload, &mut s.config, &mut s.library, &mut s.follows, apply_settings)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }),
+        "sync.webdav" => {
+            let (url, user, pass, include_settings) = with_state(|s| {
+                let sc = &s.config.sync;
+                Ok((sc.webdav_url.clone(), sc.webdav_user.clone(), sc.webdav_pass.clone(), sc.include_settings))
+            })?;
+            if url.trim().is_empty() {
+                return Err("Enter your WebDAV folder address first.".into());
+            }
+            let remote = sync::webdav_fetch(&url, &user, &pass)?;
+            let (mut report, outgoing) = with_state(|s| {
+                let report = match &remote {
+                    Some(inc) => sync::merge_payload(inc, &mut s.config, &mut s.library, &mut s.follows, include_settings)?,
+                    None => {
+                        let mut r = sync::SyncReport::default();
+                        r.refresh_summary();
+                        r
+                    }
+                };
+                let outgoing = sync::build_payload(&s.config, &s.library, &s.follows, include_settings);
+                Ok((report, outgoing))
+            })?;
+            sync::webdav_push(&url, &user, &pass, &outgoing)?;
+            with_state(|s| {
+                if remote.is_none() {
+                    report.summary = format!("Uploaded {} works to WebDAV", outgoing.entries.len());
+                }
+                s.config.sync.last_synced = Some(chrono::Utc::now());
+                s.config.sync.last_sync_summary = report.summary.clone();
+                s.config.save()?;
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            })
+        }
+        "sync.lan.start" => {
+            let allow_pin_pairing = a.get("allow_pin_pairing").and_then(Value::as_bool).unwrap_or(true);
+            let (device_id, device_name) = with_state(|s| {
+                sync::ensure_device_id(&mut s.config);
+                Ok((s.config.sync.device_id.clone(), s.config.sync.device_name.clone()))
+            })?;
+            if let Ok(mut g) = LAN_HOST.lock() {
+                if let Some(mut old) = g.take() {
+                    old.stop();
+                }
+            }
+            let handler: sync::LanHandler = std::sync::Arc::new(|op| match op {
+                sync::LanOp::Sync(incoming) => with_state(|s| {
+                    let apply_settings = s.config.sync.include_settings;
+                    sync::merge_payload(&incoming, &mut s.config, &mut s.library, &mut s.follows, apply_settings)?;
+                    let out = sync::build_payload(&s.config, &s.library, &s.follows, apply_settings);
+                    sync::encode_gzip(&out)
+                }),
+                sync::LanOp::ListBooks => with_state(|s| serde_json::to_vec(&sync::local_book_ids(&s.library)).map_err(|e| e.to_string())),
+                sync::LanOp::GetBook(id) => with_state(|s| {
+                    let b = sync::export_book_bundle(&s.library, &id)?;
+                    serde_json::to_vec(&b).map_err(|e| e.to_string())
+                }),
+                sync::LanOp::PutBook(_id, bytes) => {
+                    let b: sync::BookBundle = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid book data: {e}"))?;
+                    with_state(|s| sync::import_book_bundle(&mut s.library, b))?;
+                    Ok(Vec::new())
+                }
+                sync::LanOp::LookupPeerSecret(peer_id) => with_state(|s| {
+                    Ok(s.config
+                        .sync
+                        .find_paired_peer(&peer_id)
+                        .and_then(|p| sync::decode_secret_b64(&p.pair_secret_b64).ok())
+                        .map(|sec| sec.to_vec())
+                        .unwrap_or_default())
+                }),
+                sync::LanOp::SavePairedPeer {
+                    device_id,
+                    device_name,
+                    pair_secret_b64,
+                } => with_state(|s| {
+                    s.config.sync.upsert_paired_peer(
+                        &device_id,
+                        &device_name,
+                        "",
+                        &pair_secret_b64,
+                        Some(chrono::Utc::now()),
+                    );
+                    s.config.save()?;
+                    Ok(Vec::new())
+                }),
+            });
+            let host = sync::LanSyncHost::start(device_id, device_name, allow_pin_pairing, handler)?;
+            let out = json!({
+                "port": host.port,
+                "pin": if host.pairing_open { Some(&host.pin) } else { None },
+                "pairing_open": host.pairing_open,
+            });
+            if let Ok(mut g) = LAN_HOST.lock() {
+                *g = Some(host);
+            }
+            Ok(out)
+        }
+        "sync.lan.stop" => {
+            if let Ok(mut g) = LAN_HOST.lock() {
+                if let Some(mut old) = g.take() {
+                    old.stop();
+                }
+            }
+            Ok(Value::Null)
+        }
+        "sync.lan.discover" => {
+            let timeout_ms = a.get("timeout_ms").and_then(Value::as_u64).unwrap_or(1300);
+            let (my_id, paired) = with_state(|s| {
+                sync::ensure_device_id(&mut s.config);
+                Ok((s.config.sync.device_id.clone(), s.config.sync.paired_peers.clone()))
+            })?;
+            let peers = sync::discover_lan_peers(&paired, &my_id, timeout_ms);
+            let out: Vec<Value> = peers
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "device_id": p.device_id,
+                        "device_name": p.device_name,
+                        "addr": p.addr,
+                        "pairing_open": p.pairing_open,
+                        "is_paired": p.is_paired,
+                        "last_synced": p.last_synced.map(|d| d.timestamp()),
+                    })
+                })
+                .collect();
+            Ok(Value::Array(out))
+        }
+        "sync.lan.unpair" => {
+            let device_id = arg_str(a, "device_id")?;
+            with_state(|s| {
+                s.config.sync.remove_paired_peer(device_id);
+                s.config.save()?;
+                Ok(sync_status_json(s))
+            })
+        }
+        "sync.lan.connect" => {
+            let include_books = a.get("include_books").and_then(Value::as_bool);
+            let (my_id, my_name) = with_state(|s| {
+                sync::ensure_device_id(&mut s.config);
+                Ok((s.config.sync.device_id.clone(), s.config.sync.device_name.clone()))
+            })?;
+            let (addr, secret, peer_id_hint) = if let Some(peer_id) = a.get("device_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                let (saved_addr, secret_b64) = with_state(|s| {
+                    let p = s.config.sync.find_paired_peer(peer_id).ok_or_else(|| "This device is not paired.".to_string())?;
+                    Ok((p.last_addr.clone(), p.pair_secret_b64.clone()))
+                })?;
+                let raw_addr = a.get("addr").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(&saved_addr);
+                let addr = sync::normalize_lan_addr(raw_addr)?;
+                let secret = sync::decode_secret_b64(&secret_b64)?;
+                (addr, secret, Some(peer_id.to_string()))
+            } else {
+                let (addr, pin) = sync::parse_lan_target(arg_str(a, "addr")?, a.get("pin").and_then(Value::as_str).unwrap_or_default())?;
+                let mut paired = sync::lan_pair(&addr, &pin, &my_id, &my_name)?;
+                paired.last_addr = addr.clone();
+                let secret = sync::decode_secret_b64(&paired.pair_secret_b64)?;
+                let pid = paired.device_id.clone();
+                with_state(|s| {
+                    s.config.sync.upsert_paired_peer(
+                        &paired.device_id,
+                        &paired.device_name,
+                        &paired.last_addr,
+                        &paired.pair_secret_b64,
+                        paired.last_synced,
+                    );
+                    s.config.save()
+                })?;
+                (addr, secret, Some(pid))
+            };
+            let report = lan_sync_with_secret(&addr, &my_id, &secret, peer_id_hint.as_deref(), include_books)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
         }
         _ => Err(format!("unknown method '{method}'")),
     }
@@ -1352,6 +2048,40 @@ mod tests {
         assert_eq!(lib["ok"], json!([]));
         let bad: Value = serde_json::from_str(&handle("nope", "{}")).unwrap();
         assert!(bad["err"].is_string());
+
+        // Mutes round-trip
+        let m: Value = serde_json::from_str(&handle("mutes.add", &json!({"kind": "tag", "value": "Angst"}).to_string())).unwrap();
+        assert_eq!(m["ok"]["tags"], json!(["Angst"]));
+        let m2: Value = serde_json::from_str(&handle("mutes.remove", &json!({"kind": "tag", "value": "angst"}).to_string())).unwrap();
+        assert_eq!(m2["ok"]["tags"], json!([]));
+
+        // Saved searches round-trip
+        let ss: Value = serde_json::from_str(&handle("saved_searches.save", &json!({"name": "Fluff", "query": {"query": "coffee"}}).to_string())).unwrap();
+        let ssid = ss["ok"]["id"].as_str().unwrap().to_string();
+        let list: Value = serde_json::from_str(&handle("saved_searches.list", "{}")).unwrap();
+        assert_eq!(list["ok"].as_array().unwrap().len(), 1);
+
+        // Local Mark for Later, Bookmark & Note work without AO3 sign-in
+        let later: Value = serde_json::from_str(&handle("work.mark_later", &json!({
+            "id": "555",
+            "write_ao3": true,
+            "meta": {"id": "555", "title": "Coffee Story", "authors": ["writer"]}
+        }).to_string())).unwrap();
+        assert_eq!(later["ok"]["local"], json!(true));
+        let bm: Value = serde_json::from_str(&handle("work.bookmark", &json!({
+            "id": "555",
+            "notes": "Loved it",
+            "write_ao3": true,
+            "meta": {"id": "555", "title": "Coffee Story"}
+        }).to_string())).unwrap();
+        assert_eq!(bm["ok"]["local"], json!(true));
+        let hist: Value = serde_json::from_str(&handle("history.get", "{}")).unwrap();
+        assert_eq!(hist["ok"]["stats"]["total_works"], json!(1));
+        assert_eq!(hist["ok"]["items"][0]["personal_notes"], json!("Loved it"));
+
+        handle("saved_searches.delete", &json!({"id": ssid}).to_string());
+        let list2: Value = serde_json::from_str(&handle("saved_searches.list", "{}")).unwrap();
+        assert_eq!(list2["ok"].as_array().unwrap().len(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

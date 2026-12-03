@@ -31,9 +31,6 @@ Your EPUBs and PDFs · free classics · AO3 and the story forums · highlights, 
 
 <br>
 
-> [!IMPORTANT]
-> **The AO3 features haven't been tested against the live site yet.** Archive of Our Own has been down for maintenance while they were built, so searching AO3, following authors and tags, downloading works, signing in and leaving kudos were only tested against saved pages. They'll be tested, and fixed where needed, once AO3 is back online. Everything else works now, including reading the AO3 works you've already downloaded.
-
 *Flax Reader used to be called AO3 Reader. Updating keeps your library, progress and settings.*
 
 ## ⚡ Light and fast
@@ -42,12 +39,12 @@ Speed and a small footprint aren't an afterthought: they're what Flax Reader is 
 
 | | 🪟 Windows | 🤖 Android |
 | :--- | :--- | :--- |
-| **Download** | **6.3 MB** zip: one 15 MB exe, no installer, no runtime | **10.8 MB** APK |
+| **Download** | Windows x64 installer (`…-windows-x64-setup.exe`) or single executable | Android APK (`…-android.apk`) with built-in update checker |
 | **Memory in the library** | **8.6 MB** | 25 MB |
 | **Memory while reading** | **10.8 MB** (*Alice in Wonderland*), **13.1 MB** (*Moby-Dick*, 215,000 words) | 33 MB (a 120,000-word novel) |
 | **Start-up** | **0.12 s** to a usable window (0.47 s the first time after a restart) | 0.7–0.8 s cold start |
 
-<sub>Measured 31 October 2026 on version 2.5. Windows: Task Manager's Memory column (private working set) on an Intel Core i5-13400F, Windows 11. Android: total PSS from `dumpsys meminfo` and `am start -W` on the Android 15 emulator; real phones differ a little.</sub>
+<sub>Measured on the native Windows and Android engines (baseline v2.5 benchmark on Intel Core i5-13400F / Android 15). Real hardware differs a little.</sub>
 
 **How it stays light**
 - **Native, with no web engine.** Windows draws with Win32, Direct2D (on the CPU, so it needs no GPU driver) and DirectWrite. Android uses its own views and text layout, with no AndroidX, Compose or WebView. No Electron, no bundled browser.
@@ -181,15 +178,21 @@ The same reader, highlights, dictionary, catalogues, Following and themes, built
 - **Copy:** copy any passage.
 
 ### 🎀 Archive of Our Own
-*Not yet tested against the live site; see the note at the top.*
-- **Search** with AO3's own filters: title, author, fandoms, relationships, characters, tags, rating, category, completion, crossovers, word count and language, sorted the way you like.
+- **Search & saved presets:** Search with AO3's filters (title, author, fandoms, relationships, characters, tags, rating, category, completion, crossovers, word count, kudos/hits, language) and save reusable **search presets** that appear in Search and **Following → Saved** across devices.
+- **Tappable tags & global mutes:** On Android, tap any author, fandom, relationship or tag on a work card to search for it, follow it, or add it to your **Global mutes** (works, authors, and tags hidden everywhere, with an optional *"Show"* toggle and synced across devices).
 - **Paste a link** to any work to save it to your library, or open an AO3 page you saved.
-- **The work's details** come first, as on the Archive: rating, warnings, category, fandoms, relationships, characters, tags, summary and the author's notes.
-- **Follow** authors, tags and collections, and **leave kudos** from the reader. Sign in to read works that are only for logged-in users.
-- **Comments:** read a chapter's comments in Contents › Comments, and post your own when you're signed in.
-- **Your AO3 lists:** bring in your bookmarks (as favourites, in a collection of their own) and Marked for Later (on your For later shelf). They download when you open them.
-- **AO3's own EPUB:** save the EPUB AO3 makes of any work, from its ⋯ menu.
-- **Your AO3 downloads:** import EPUBs you downloaded from AO3, and their tags, warnings and summaries come with them. *(Works now.)*
+- **Series support:** Multi-part AO3 series metadata is parsed directly onto works, with an interactive series browser dialog and previous/next part navigation at the end of a work.
+- **The work's details** come first, as on the Archive: rating, warnings, category, fandoms, relationships, characters, tags, series, summary and the author's notes (plus optional **Kudos/Hits %** ratio badges in Android Settings → Sources).
+- **End-of-work reader sheet & write-back:** Reaching the end of a work opens quick actions to leave kudos (tracking what you've kudosed), read/post comments, bookmark (with private/rec options), mark for later, write a synced personal note, or jump to the next work in the series. Bookmarks and Marked for Later write back to your AO3 account when signed in, and always save locally (`Favorites` / `AO3 bookmarks` / `For later`) so everything syncs cleanly even when signed out.
+- **Follow** authors, tags and collections. After opening a followed tag or author on Android, filter and sort results by latest, kudos, hits, bookmarks, comments, word count, date posted, timeframe, completion, rating, include/exclude tags, or unread status.
+- **Export & AO3 downloads:** Flax Reader downloads and stores AO3 works directly for offline reading and can export any saved work as HTML, Markdown, or plain text. Note that **AO3's own EPUB/MOBI/AZW3/PDF download buttons are currently unavailable** (disabled upstream / not yet working reliably), so **Save AO3's EPUB** isn't available yet; EPUBs and HTML files you already have saved can still be imported into Flax Reader with all tags and metadata intact.
+
+### 🔄 Cross-device Sync
+Keep your Windows desktop and Android phone in sync (*Settings → Sync* on both platforms):
+- **Wi-Fi (LAN) sync with auto-discovery & paired devices:** Devices on the same Wi-Fi automatically discover each other. Pair once with a 6-digit PIN (using an ephemeral X25519 + ChaCha20-Poly1305 handshake) to exchange a 256-bit device key; after that, sync in 1 click without re-entering an IP or PIN, or enable **Auto-sync with paired devices on Wi-Fi** to listen quietly for paired devices and sync automatically. All paired transfers are encrypted with ChaCha20-Poly1305 and authenticated with HMAC-SHA256.
+- **WebDAV sync:** Connect Nextcloud, Koofr, Box, or any standard WebDAV server (HTTPS required for public servers) to sync automatically at startup or manually in one click.
+- **`.flaxsync` portable bundles:** Export and import compact gzip-compressed sync bundles manually via file sharing or USB.
+- **What syncs:** Library entries, reading shelves and collections, favourites, chapter & page progress, bookmarks, highlights, personal notes, kudosed status, global mutes, saved search presets, followed feeds/unread markers, and compatible reader settings.
 
 ### 👤 Accounts
 - **One place to sign in:** Archive of Our Own, SpaceBattles and Sufficient Velocity, each with its own card under Accounts (Settings › Sources on Android).
@@ -198,22 +201,23 @@ The same reader, highlights, dictionary, catalogues, Following and themes, built
 - **Not here:** Royal Road asks for a browser check, which Flax Reader doesn't do. Catalogues with a sign-in (Standard Ebooks for patrons, Calibre, Kavita, Komga) keep it with the catalogue.
 
 ### 🌐 Finding books
-- **Your own files:** open EPUB books, PDFs and AO3 web pages with **Import your own files** in Browse, or open them with Flax Reader from your file manager.
+- **Your own files:** open EPUB books, PDFs, `.flaxsync` bundles and AO3 web pages with **Import your own files** in Browse, or open them with Flax Reader from your file manager.
 - **Project Gutenberg:** browse and search tens of thousands of free books, built in.
 - **Standard Ebooks:** carefully edited public-domain books, built in. Its newest releases are free to everyone; its patrons can add the full catalogue with their sign-in.
 - **SpaceBattles and Sufficient Velocity:** browse the story boards, and save any story's chapters (its "threadmarks") to your library.
 - **Your catalogues:** add any OPDS catalogue, such as Calibre's content server, Kavita, Komga or a library's catalogue, with a sign-in if it needs one.
 - **Other sites:** Flax Reader only fetches from sites that answer a plain request. Sites behind a bot check (FanFiction.net, Scribble Hub, Webnovel, Feedbooks) aren't fetched; save their pages or books and import them instead.
 
-### 🔔 Following
+### 🔔 Following & Home Updates
 - **Stories:** paste a link to a story on SpaceBattles or Sufficient Velocity and it's saved to your library and kept up to date as new chapters come out. Royal Road stories tell you about new chapters too, which open in your browser (Royal Road's chapter pages ask for a browser check).
 - **Shelves:** follow any catalogue shelf, such as Project Gutenberg's latest books, Standard Ebooks' new releases or a forum's newest stories, to see what's added.
-- **AO3:** follow authors, tags and collections.
-- **New and updated** works and chapters are marked, and a badge on Following shows how many are unread. Feeds are checked at most every 30 minutes, one at a time.
+- **AO3:** follow authors, tags and collections, or switch to **Saved** to launch any saved search preset.
+- **Home WIP update checks:** On Android's Library (Home) screen, tap the refresh icon to check saved incomplete AO3 works for new chapters—updated works display a `+N ch` badge, a Home updates banner, and a one-tap **Update** button alongside your unread Following count.
 
-### 📚 Library
+### 📚 Library & History
 - **Shelves:** Reading, Completed, For later and Favourites.
 - **Collections:** make your own, like folders of books, and put a book in as many as you like. Pick one to see just its books.
+- **History & reading stats (Android):** open *Settings → History & stats* for total works, words read, kudosed works, top fandoms/ships/authors, personal note previews, and history filters.
 - **Find and sort:** search your library by title, author or tag, and sort by recently read, title, date added or author.
 - **Export:** save a book as a web page, Markdown or plain text.
 
@@ -225,8 +229,8 @@ The same reader, highlights, dictionary, catalogues, Following and themes, built
 
 ### 🎨 Themes and settings
 - **Nine themes:** Linen, Paper Light, Warm Sepia, Dark Slate, OLED Black, Nord Arctic, Midnight Blue, High Contrast and your own colours. They can follow your system's light or dark mode.
-- **Settings in categories:** Appearance, Text, Reading, Accessibility, Library & files, Sources and About (and Updates and Shortcuts on Windows).
-- **Updates:** the Windows app can check GitHub for new versions.
+- **Settings in categories:** Appearance, Text, Reading, Accessibility, Library & files, Sources, Sync, History & stats (Android), Updates and About (plus Shortcuts on Windows).
+- **Updates:** both the Windows app and Android app can check GitHub Releases for new versions (automatically on startup or manually in About / Updates).
 
 ---
 
@@ -237,10 +241,11 @@ The same reader, highlights, dictionary, catalogues, Following and themes, built
 <td width="50%" valign="top">
 
 **🪟 Windows**
-1. Download `flax-reader-…-windows-x64.zip` from [Releases](https://github.com/AgastyaShenoy/flax-reader/releases/latest).
-2. Extract it and run `FlaxReader.exe`. There's no installer.
+1. Download `flax-reader-…-windows-x64-setup.exe` from [Releases](https://github.com/AgastyaShenoy/flax-reader/releases/latest).
+2. Run the installer to install Flax Reader with Start Menu & optional Desktop shortcuts and optional `.flaxsync` / `.epub` file associations.
+3. Updating or uninstalling leaves your library and settings in `%APPDATA%\ao3reader` untouched. (A standalone single-exe release is also available for portable use.)
 
-Requires 64-bit Windows 10 or 11. The exe isn't code-signed, so SmartScreen may ask you to confirm the first time.
+Requires 64-bit Windows 10 or 11. The installer isn't code-signed, so SmartScreen may ask you to confirm the first time.
 
 </td>
 <td width="50%" valign="top">

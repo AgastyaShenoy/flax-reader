@@ -13,8 +13,8 @@ android {
         applicationId = "org.ao3reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "2.5.3"
+        versionCode = 10
+        versionName = "2.6.0"
     }
 
     buildTypes {

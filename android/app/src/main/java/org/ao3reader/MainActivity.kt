@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -40,6 +41,11 @@ class MainActivity : Activity() {
     val catalogs = CatalogState()
     val following = FollowingState()
     val imports = ImportState()
+
+    var availableUpdate: org.json.JSONObject? = null
+    var updateDismissed = false
+    var updateChecking = false
+    var updateStatusText: String? = null
 
     companion object {
         const val LIBRARY = 0
@@ -85,7 +91,17 @@ class MainActivity : Activity() {
         // Stop reading aloud and drawing PDF pages: nothing will show them any more.
         reader?.saveProgress()
         reader?.close()
+        runCatching { Core.req("sync.lan.stop") }
         super.onDestroy()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            if ((reader as? ReaderScreen)?.handleVolumeKey(keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) == true) {
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun isNight(c: Configuration) = (c.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -104,6 +120,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         val init = Core.obj("init", json("dir" to filesDir.absolutePath))
         Settings.themes = init.getJSONArray("themes").objects().map(::Pal)
+        Settings.appContext = applicationContext
         Settings.load()
         Settings.night = isNight(resources.configuration)
         tab = savedInstanceState?.getInt("tab", LIBRARY) ?: LIBRARY
@@ -131,7 +148,13 @@ class MainActivity : Activity() {
         val reopen = savedInstanceState?.getString("open")
         if (reopen != null) openWork(reopen)
         // "Open with" is handled once, not again when the screen is recreated.
-        else if (savedInstanceState == null) openIntent(intent)
+        else if (savedInstanceState == null) {
+            openIntent(intent)
+            maybeAutoSync(startLanHost = true)
+            if (Settings.config.optBoolean("check_updates_on_startup", true)) {
+                checkForAppUpdate(manual = false)
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -193,9 +216,18 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun flushFollowingVisited() {
+        if (following.visitedKinds.isEmpty()) return
+        for (k in following.visitedKinds) {
+            runCatching { Core.req("follows.read", json("kind" to k)) }
+        }
+        following.visitedKinds.clear()
+    }
+
     override fun onPause() {
         super.onPause()
         reader?.saveProgress()
+        if (tab == FOLLOWING) flushFollowingVisited()
     }
 
     @Deprecated("Document picker results")
@@ -290,7 +322,7 @@ class MainActivity : Activity() {
             // the accent. Everything else in the bar stays quiet.
             if (sel) iconBox.background = rounded(p.selected, dpf(14))
             iconBox.addView(icon(res, if (sel) p.accentMark else p.muted, 24), frame(dp(24), dp(24), Gravity.CENTER))
-            if (i == FOLLOWING && unread > 0) {
+            if (i == FOLLOWING && tab != FOLLOWING && unread > 0) {
                 // New works from followed authors and tags.
                 iconBox.addView(label(if (unread > 99) "99+" else "$unread", 9.5f, p.onAccent, bold = true).apply {
                     gravity = Gravity.CENTER
@@ -307,6 +339,7 @@ class MainActivity : Activity() {
     }
 
     fun show(i: Int) {
+        if (tab == FOLLOWING && i != FOLLOWING) flushFollowingVisited()
         animateTab = i != tab
         tab = i
         rebuild()
@@ -407,7 +440,80 @@ class MainActivity : Activity() {
         Anim.enter(r.view, dy = dpf(28), ms = 220)
         if (!hintShown) {
             hintShown = true
-            toast("Tap the middle, top or bottom of the page for the menu; tap the sides to turn pages.")
+            toast("Tap the sides to turn pages; tap the middle for controls.")
+        }
+    }
+
+    private fun maybeAutoSync(startLanHost: Boolean = false) {
+        val st = runCatching { Core.obj("sync.status") }.getOrNull() ?: return
+        if (st.optBoolean("webdav_auto_sync") && st.optString("webdav_url").isNotBlank()) {
+            Core.background("sync.webdav", org.json.JSONObject()) { r ->
+                r.onSuccess {
+                    Settings.load()
+                    if (reader == null) rebuild()
+                }
+            }
+        }
+        if (st.optBoolean("lan_auto_sync", true)) {
+            if (startLanHost && !st.optBoolean("lan_running")) {
+                runCatching { Core.obj("sync.lan.start", json("allow_pin_pairing" to false)) }
+            }
+            val paired = st.optJSONArray("paired_peers")
+            if (paired != null && paired.length() > 0) {
+                Thread {
+                    val peers = runCatching {
+                        withWifiMulticastLock(this) {
+                            Core.req("sync.lan.discover", json("timeout_ms" to 1200)) as? org.json.JSONArray
+                        }
+                    }.getOrNull() ?: return@Thread
+                    for (i in 0 until peers.length()) {
+                        val p = peers.optJSONObject(i) ?: continue
+                        if (!p.optBoolean("is_paired")) continue
+                        val did = p.optString("device_id")
+                        val addr = p.optString("addr")
+                        if (did.isNotBlank() && addr.isNotBlank()) {
+                            val ok = runCatching {
+                                Core.obj("sync.lan.connect", json("device_id" to did, "addr" to addr))
+                            }.isSuccess
+                            if (ok) {
+                                runOnUiThread {
+                                    Settings.load()
+                                    if (reader == null) rebuild()
+                                }
+                                break
+                            }
+                        }
+                    }
+                }.start()
+            }
+        }
+    }
+
+    fun checkForAppUpdate(manual: Boolean = false) {
+        if (updateChecking) return
+        updateChecking = true
+        val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.0" }.getOrDefault("2.6.0")
+        if (manual && currentTab == SETTINGS) rebuild()
+        Core.background("update.check", json("version" to ver)) { r ->
+            updateChecking = false
+            r.onSuccess { v ->
+                val info = v as? org.json.JSONObject
+                availableUpdate = info
+                if (info != null) {
+                    updateDismissed = false
+                    updateStatusText = "Version ${info.getString("latest_version")} is available."
+                    if (manual) toast("Update available: ${info.getString("latest_version")}")
+                } else {
+                    updateStatusText = "You're on the latest version ($ver)."
+                    if (manual) toast("You're on the latest version ($ver)")
+                }
+            }.onFailure { err ->
+                updateStatusText = "Couldn't check for updates: ${err.message}"
+                if (manual) toast(updateStatusText!!)
+            }
+            if (reader == null && (currentTab == LIBRARY || (currentTab == SETTINGS && settingsPage == SETTINGS_ABOUT))) {
+                rebuild()
+            }
         }
     }
 
@@ -422,6 +528,7 @@ class MainActivity : Activity() {
         rebuild()
         root.addView(r.view)
         Anim.exit(r.view, dy = dpf(28), ms = 160) { root.removeView(r.view) }
+        maybeAutoSync(startLanHost = false)
     }
 
     /** Downloads a work; `done` gets the work id on success, `failed` the error (else it's a toast). */
@@ -468,6 +575,7 @@ class LibraryState {
     /** Where the list was scrolled to (first row and its offset), kept across rebuilds. */
     var listPos = 0
     var listTop = 0
+    var checkingUpdates = false
 }
 
 class ImportState {

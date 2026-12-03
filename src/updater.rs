@@ -76,11 +76,28 @@ pub fn is_newer_version(latest_tag: &str, current_ver: &str) -> bool {
     }
 }
 
-/// Blocking; call from a worker thread.
-pub fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
+/// Picks the highest-priority release asset URL matching `preferred_exts` in order.
+pub fn select_release_asset(assets: &[GitHubReleaseAsset], preferred_exts: &[&str]) -> Option<String> {
+    for ext in preferred_exts {
+        let lower_ext = ext.to_ascii_lowercase();
+        if let Some(a) = assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(&lower_ext)) {
+            return Some(a.browser_download_url.clone());
+        }
+    }
+    None
+}
+
+/// Checks GitHub Releases for a newer version than `current_version` and resolves a download
+/// asset matching `preferred_exts` in priority order. Blocking; call from a worker thread.
+pub fn check_for_updates_for(current_version: &str, preferred_exts: &[&str]) -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let ua = if preferred_exts.iter().any(|e| e.eq_ignore_ascii_case(".apk")) {
+        format!("FlaxReader-Android/{current_version} (+https://github.com/AgastyaShenoy/flax-reader)")
+    } else {
+        format!("FlaxReader-Desktop/{current_version} (Windows; +https://github.com/AgastyaShenoy/flax-reader)")
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .user_agent(concat!("FlaxReader-Desktop/", env!("CARGO_PKG_VERSION"), " (Windows; +https://github.com/AgastyaShenoy/flax-reader)"))
+        .user_agent(&ua)
         .timeout_global(Some(std::time::Duration::from_secs(10)))
         .http_status_as_error(false)
         .build()
@@ -109,12 +126,8 @@ pub fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
         return Ok(None);
     }
 
-    if is_newer_version(&release.tag_name, CURRENT_VERSION) {
-        let direct_download_url = release
-            .assets
-            .iter()
-            .find(|a| a.name.ends_with(".exe") || a.name.ends_with(".zip"))
-            .map(|a| a.browser_download_url.clone());
+    if is_newer_version(&release.tag_name, current_version) {
+        let direct_download_url = select_release_asset(&release.assets, preferred_exts);
 
         let published_date = release
             .published_at
@@ -125,7 +138,7 @@ pub fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
 
         Ok(Some(UpdateInfo {
             latest_version: release.tag_name.clone(),
-            current_version: CURRENT_VERSION.to_string(),
+            current_version: current_version.to_string(),
             release_name: release.name.unwrap_or_else(|| release.tag_name.clone()),
             release_notes: release.body.unwrap_or_default(),
             release_url: release.html_url,
@@ -135,6 +148,11 @@ pub fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
     } else {
         Ok(None)
     }
+}
+
+/// Blocking; call from a worker thread.
+pub fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
+    check_for_updates_for(CURRENT_VERSION, &[".exe", ".msi", ".zip"])
 }
 
 #[cfg(test)]
@@ -157,5 +175,36 @@ mod tests {
         assert!(!is_newer_version("v2.0.0-beta.2", "2.0.0"));
         assert!(!is_newer_version("v2.0.0-beta.2", "2.0.0-beta.2"));
         assert!(!is_newer_version("v1.1.0", "2.0.0-beta.2"));
+    }
+
+    #[test]
+    fn test_preferred_asset_selection() {
+        let assets = vec![
+            GitHubReleaseAsset {
+                name: "flax-reader-v2.6.0-windows-x64.zip".into(),
+                browser_download_url: "https://example.com/app.zip".into(),
+                size: 100,
+            },
+            GitHubReleaseAsset {
+                name: "flax-reader-v2.6.0-windows-x64-setup.exe".into(),
+                browser_download_url: "https://example.com/setup.exe".into(),
+                size: 200,
+            },
+            GitHubReleaseAsset {
+                name: "flax-reader-v2.6.0-android.apk".into(),
+                browser_download_url: "https://example.com/app.apk".into(),
+                size: 300,
+            },
+        ];
+
+        assert_eq!(
+            select_release_asset(&assets, &[".exe", ".msi", ".zip"]).as_deref(),
+            Some("https://example.com/setup.exe")
+        );
+        assert_eq!(
+            select_release_asset(&assets, &[".apk"]).as_deref(),
+            Some("https://example.com/app.apk")
+        );
+        assert_eq!(select_release_asset(&assets, &[".dmg"]), None);
     }
 }

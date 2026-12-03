@@ -182,6 +182,8 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
     private var colW = 0f
     private var dual = false
     private var key = ""
+    private var bodyLineH = 40f
+    private var avgCharW = 14f
 
     var paged = true
     var page = 0
@@ -250,8 +252,9 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
     private val shadowPaint = Paint()
     private var shadowFor = 0
 
-    /** Space kept clear at the top for a camera cutout. */
+    /** Space kept clear at the top and bottom for camera cutouts / system bars. */
     var safeTop = 0
+    var safeBottom = 0
 
     // Selecting text: a long press picks a word, dragging (or the handles) moves its ends.
     private val spots = mutableListOf<Spot>()
@@ -268,12 +271,20 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
     private var swallow = false
     private val handleAt = arrayOfNulls<android.graphics.PointF>(2)
 
-    private val margin get() = context.dp(if (width > context.dp(700)) 48 else 22).toFloat()
-    private val headH get() = safeTop + context.dpf(34)
-    private val footH get() = context.dpf(30)
+    private val margin get(): Float {
+        val baseDp = Settings.typo.optDouble("side_margin", 22.0).toFloat().coerceIn(8f, 64f)
+        val wideBonus = if (width > context.dp(700)) 24f else 0f
+        return context.dpf(baseDp + wideBonus)
+    }
+    private val vPadPx get() = context.dpf(Settings.typo.optDouble("vertical_margin", 16.0).toFloat().coerceIn(0f, 36f))
+    private val showHead get() = !Settings.typo.optBoolean("focus_mode") && Settings.typo.optBoolean("show_running_header", true)
+    private val showFoot get() = !Settings.typo.optBoolean("focus_mode") && Settings.typo.optBoolean("show_page_footer", true)
+    private val headH get() = safeTop + context.dpf(if (showHead) 28 else 8) + vPadPx
+    private val footH get() = safeBottom + context.dpf(if (showFoot) 26 else 8) + vPadPx
     private val pageH get() = (height - headH - footH).coerceAtLeast(context.dpf(120))
 
-    val pageCount get() = pages.size
+    val pageCount get() = pages.size.coerceAtLeast(1)
+    val currentPageIndex get() = page.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
     val spread get() = dual
 
     fun setChapter(anchor: Float) {
@@ -305,13 +316,18 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
 
     // ---- layout -----------------------------------------------------------------------
 
-    private fun typeface(t: JSONObject): Typeface = when (t.opt("font_family")) {
-        "Serif" -> Typeface.SERIF
-        "Monospace" -> Typeface.MONOSPACE
-        // Bundled easy-to-read fonts.
-        "Atkinson" -> resources.getFont(R.font.atkinson)
-        "OpenDyslexic" -> resources.getFont(R.font.opendyslexic)
-        else -> Typeface.SANS_SERIF
+    private fun typeface(t: JSONObject): Typeface = FontManager.resolveReadingTypeface(context, t)
+
+    fun pageLayoutSignature(): String {
+        val t = Settings.typo
+        return "$width|$height|$paged|$dual|${t.opt("font_family")}|${t.optString("custom_font_path")}|${t.optDouble("font_size")}|${t.optInt("font_weight", 400)}|${t.optDouble("line_spacing_multiplier")}|${t.optDouble("paragraph_spacing")}|${t.optDouble("side_margin", 22.0)}|${t.optDouble("vertical_margin", 16.0)}|${t.optString("text_alignment")}|${t.optBoolean("indent_paragraphs")}|${t.optDouble("letter_spacing")}|${t.optDouble("word_spacing")}|${t.optBoolean("focus_mode")}|${t.optBoolean("show_running_header", true)}|${t.optBoolean("show_page_footer", true)}"
+    }
+
+    fun estimatedWordsPerPage(): Float {
+        if (colW <= 0f || pageH <= 0f) return 260f
+        val charsPerLine = (colW / avgCharW).coerceAtLeast(12f)
+        val linesPerPage = (pageH / bodyLineH).coerceAtLeast(4f)
+        return ((charsPerLine / 5.6f) * linesPerPage).coerceIn(80f, 1200f)
     }
 
     private fun ensureLayout() {
@@ -321,7 +337,7 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
         dual = paged && wide && layoutMode != "Single"
         val gutter = context.dpf(56)
         colW = if (dual) (width - 2 * margin - gutter) / 2 else width - 2 * margin
-        val k = "${reader.chapter}|$width|$height|$paged|$dual|$t|${reader.hitsKey}|${reader.highlightsKey}"
+        val k = "${reader.chapter}|${pageLayoutSignature()}|${t}|${reader.hitsKey}|${reader.highlightsKey}"
         if (k == key) return
         key = k
         build(t)
@@ -400,6 +416,8 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
             // Extra space between letters, in ems.
             letterSpacing = t.optDouble("letter_spacing", 0.0).toFloat().coerceIn(0f, 0.5f)
         }
+        bodyLineH = max(size * mult, 1f)
+        avgCharW = max(body.measureText("etaoin shrdlu") / 13f, 4f)
         // Extra space between words: wider spaces (see `spannable`), which line breaking measures.
         spaceScale = 1f + t.optDouble("word_spacing", 0.0).toFloat().coerceIn(0f, 2f) * size / body.measureText(" ").coerceAtLeast(1f)
         val small = TextPaint(body).apply { textSize = size * 0.9f }
@@ -622,6 +640,17 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
         text(m.getString("title"), 24f, p.text, bold = true)
         y += context.dpf(4)
         text("by " + m.getJSONArray("authors").strings().joinToString(", "), 14f, p.muted)
+        val seriesArr = m.optJSONArray("series")
+        if (seriesArr != null && seriesArr.length() > 0) {
+            for (i in 0 until seriesArr.length()) {
+                val sObj = seriesArr.getJSONObject(i)
+                val sName = sObj.optString("name")
+                if (sName.isNotEmpty()) {
+                    y += context.dpf(4)
+                    text("Part ${sObj.optInt("part", 1)} of $sName", 13.5f, p.accentText, bold = true)
+                }
+            }
+        }
         y += context.dpf(12)
         val badges = mutableListOf<Pair<String, Int?>>()
         // Books from files have no AO3 rating.
@@ -747,7 +776,7 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
             val last = min(page + (if (dual) 1 else 0), pages.size - 1)
             if (last >= pages.size - 1) paraCount.toFloat() else anchorAt(pages.getOrNull(page)?.y ?: 0f)
         } else {
-            val maxScroll = max(0f, totalH + headH - height)
+            val maxScroll = max(0f, totalH + headH + footH - height)
             if (scrollPos >= maxScroll - 1f && maxScroll > 0) paraCount.toFloat() else anchorAt(scrollPos)
         }
     }
@@ -764,12 +793,71 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
             page = pages.indexOfLast { it.y <= y + 0.5f }.coerceAtLeast(0)
             if (dual) page -= page % 2
         } else {
-            scrollPos = y.coerceIn(0f, max(0f, totalH + headH - height))
+            scrollPos = y.coerceIn(0f, max(0f, totalH + headH + footH - height))
         }
         invalidate()
     }
 
     // ---- navigation ---------------------------------------------------------------------
+
+    fun goToPage(p: Int) {
+        if (pages.isEmpty()) return
+        clearSelection()
+        ruler = 0
+        page = p.coerceIn(0, pages.size - 1)
+        if (dual) page -= page % 2
+        invalidate()
+        reader.positionChanged()
+        reader.userMoved()
+    }
+
+    fun pageFraction(): Float = if (paged) {
+        if (pages.size <= 1) 0f else (currentPageIndex.toFloat() / (pages.size - 1)).coerceIn(0f, 1f)
+    } else {
+        val maxScroll = max(0f, totalH + headH + footH - height)
+        if (maxScroll <= 0f) 0f else (scrollPos / maxScroll).coerceIn(0f, 1f)
+    }
+
+    fun goToFraction(frac: Float) {
+        val f = frac.coerceIn(0f, 1f)
+        clearSelection()
+        ruler = 0
+        if (paged) {
+            if (pages.isEmpty()) return
+            page = Math.round(f * (pages.size - 1)).coerceIn(0, pages.size - 1)
+            if (dual) page -= page % 2
+        } else {
+            val maxScroll = max(0f, totalH + headH + footH - height)
+            scrollPos = maxScroll * f
+        }
+        invalidate()
+        reader.positionChanged()
+        reader.userMoved()
+    }
+
+    fun scrollPageStep(forward: Boolean) {
+        if (paged) {
+            turn(forward)
+            return
+        }
+        val stepPx = (height - headH - footH) * 0.85f
+        val maxScroll = max(0f, totalH + headH + footH - height)
+        if (forward) {
+            if (scrollPos >= maxScroll - 2f) {
+                reader.nextChapter()
+                reader.userMoved()
+            } else {
+                scrollBy(stepPx)
+            }
+        } else {
+            if (scrollPos <= 2f) {
+                reader.prevChapter(toEnd = true)
+                reader.userMoved()
+            } else {
+                scrollBy(-stepPx)
+            }
+        }
+    }
 
     fun turn(forward: Boolean, byUser: Boolean = true) {
         clearSelection()
@@ -786,7 +874,7 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
     }
 
     private fun scrollBy(dy: Float) {
-        val maxScroll = max(0f, totalH + headH - height)
+        val maxScroll = max(0f, totalH + headH + footH - height)
         scrollPos = (scrollPos + dy).coerceIn(0f, maxScroll)
         invalidate()
         reader.positionChanged()
@@ -874,17 +962,25 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
             if (!paged) {
                 val endBlock = blocks.lastOrNull()
                 if (endBlock != null && e.y + scrollPos - headH >= endBlock.y) { reader.nextChapter(); return true }
-                reader.toggleChrome()
-                return true
             }
-            val y = e.y / height
-            // Bands along the top and bottom (where the bars appear) and a wide middle show the
-            // bars; the strips down the sides turn pages.
-            when {
-                y < 0.2f || y > 0.8f -> reader.toggleChrome()
-                x < 0.17f -> turn(false)
-                x > 0.83f -> turn(true)
-                else -> reader.toggleChrome()
+            fun step(fwd: Boolean) = if (paged) turn(fwd) else scrollPageStep(fwd)
+            when (Settings.typo.optString("tap_zones", "standard")) {
+                "right_hand" -> when {
+                    x < 0.20f -> step(false)
+                    x > 0.55f -> step(true)
+                    else -> reader.toggleChrome()
+                }
+                "left_hand" -> when {
+                    x < 0.45f -> step(false)
+                    x > 0.80f -> step(true)
+                    else -> reader.toggleChrome()
+                }
+                "swipe_only" -> reader.toggleChrome()
+                else -> when {
+                    x < 0.28f -> step(false)
+                    x > 0.72f -> step(true)
+                    else -> reader.toggleChrome()
+                }
             }
             return true
         }
@@ -899,7 +995,7 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
                 // Acted on when the finger lifts (see release).
                 if (abs(vx) > abs(vy)) flingVx = vx
             } else {
-                val maxScroll = max(0f, totalH + headH - height).toInt()
+                val maxScroll = max(0f, totalH + headH + footH - height).toInt()
                 scroller.fling(0, scrollPos.toInt(), 0, -vy.toInt(), 0, 0, 0, maxScroll)
                 postInvalidateOnAnimation()
             }
@@ -954,10 +1050,16 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
         val w = width.toFloat().coerceAtLeast(1f)
         val fast = abs(flingVx) > context.dpf(300)
         val forward = if (fast) flingVx < 0 else dx < 0
+        val pastEnd = up && forward && !canTurn(true) && (abs(dx) > w * 0.16f || fast)
         val commit = up && canTurn(forward) && ((fast && (dx < 0) == forward) || abs(dx) > w * 0.22f)
         if (!Anim.on) {
             dragX = 0f
             if (commit) turn(forward)
+            else if (pastEnd) reader.onReachedPastEnd()
+            return
+        }
+        if (pastEnd) {
+            animateDrag(0f, 170) { reader.onReachedPastEnd() }
             return
         }
         if (!commit) return animateDrag(0f, 170) {}
@@ -1318,13 +1420,57 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
                 drawBlock(c, b, x, top + b.y, bi, clip)
                 lineRects(b, x, top + b.y, 0f, height.toFloat())
             }
+            if (showHead || showFoot) {
+                boxPaint.style = Paint.Style.FILL
+                boxPaint.color = p.bg
+                if (showHead) {
+                    val bandTop = (headH - vPadPx * 0.35f).coerceAtLeast(safeTop + context.dpf(26))
+                    c.drawRect(0f, 0f, width.toFloat(), bandTop, boxPaint)
+                    val head = reader.chapterJson?.optString("title")?.takeIf { it.isNotEmpty() } ?: reader.meta.optString("title")
+                    headPaint.textAlign = Paint.Align.CENTER
+                    c.drawText(android.text.TextUtils.ellipsize(head, headPaint, colW, android.text.TextUtils.TruncateAt.END).toString(), x + colW / 2, safeTop + context.dpf(20), headPaint)
+                }
+                if (showFoot) {
+                    val bandBot = (height - footH + vPadPx * 0.35f).coerceAtMost(height - safeBottom - context.dpf(22))
+                    c.drawRect(0f, bandBot, width.toFloat(), height.toFloat(), boxPaint)
+                    drawFooter(c, x, x + colW, reader.footerLeft, reader.footerRight, true, true)
+                }
+            }
         }
         headPaint.textAlign = Paint.Align.LEFT
         val t = Settings.typo
+        if (!t.optBoolean("focus_mode") && t.optBoolean("show_footer_progress_line", true) && width > 0) {
+            val ly = height - safeBottom - context.dpf(2.2f)
+            val lBot = (height - safeBottom).toFloat()
+            boxPaint.style = Paint.Style.FILL
+            boxPaint.color = alpha(p.border, 0.38f)
+            c.drawRect(0f, ly, width.toFloat(), lBot, boxPaint)
+            val fillW = width.toFloat() * reader.bookProgressFraction.coerceIn(0f, 1f)
+            if (fillW > 0.5f) {
+                boxPaint.color = alpha(p.accentMark, 0.7f)
+                c.drawRect(0f, ly, fillW, lBot, boxPaint)
+            }
+        }
         // A soft colour over the page, then the reading ruler.
         if (t.has("tint") && !t.isNull("tint")) c.drawColor(alpha(Pal.opaque(t.optInt("tint")), t.optDouble("tint_strength", 0.18).toFloat().coerceIn(0f, 0.5f)))
         if (t.optBoolean("reading_ruler") && dragX == 0f) drawRuler(c)
         if (dragX == 0f) drawHandles(c)
+    }
+
+    private fun drawFooter(c: Canvas, leftX: Float, rightEdge: Float, textLeft: String, textRight: String, drawLeft: Boolean, drawRight: Boolean) {
+        val y = height - safeBottom - context.dpf(9)
+        val avail = (rightEdge - leftX).coerceAtLeast(1f)
+        if (drawLeft && textLeft.isNotEmpty()) {
+            headPaint.textAlign = Paint.Align.LEFT
+            val maxW = if (drawRight && textRight.isNotEmpty()) avail * 0.52f else avail
+            c.drawText(android.text.TextUtils.ellipsize(textLeft, headPaint, maxW, android.text.TextUtils.TruncateAt.END).toString(), leftX, y, headPaint)
+        }
+        if (drawRight && textRight.isNotEmpty()) {
+            headPaint.textAlign = Paint.Align.RIGHT
+            val maxW = if (drawLeft && textLeft.isNotEmpty()) avail * 0.62f else avail
+            c.drawText(android.text.TextUtils.ellipsize(textRight, headPaint, maxW, android.text.TextUtils.TruncateAt.END).toString(), rightEdge, y, headPaint)
+        }
+        headPaint.textAlign = Paint.Align.LEFT
     }
 
     /** Screen rectangles of block `b`'s text lines (drawn at `x`, `y`) within `top`..`bottom`. */
@@ -1366,15 +1512,16 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
             boxPaint.color = p.bg
             c.drawRect(dx, 0f, dx + width, height.toFloat(), boxPaint)
         }
-        // Focus mode: no running heads or page numbers, just the text.
-        val focus = Settings.typo.optBoolean("focus_mode")
         if (first == page) rulerLines.clear()
         for (k in 0 until if (dual) 2 else 1) {
             val pi = first + k
             if (pi >= pages.size) break
             val px = x0 + k * (colW + gutter)
             val head = if (dual && k == 0) reader.meta.getString("title") else reader.chapterJson?.optString("title") ?: ""
-            if (!focus) c.drawText(android.text.TextUtils.ellipsize(head, headPaint, colW, android.text.TextUtils.TruncateAt.END).toString(), px + colW / 2, safeTop + context.dpf(22), headPaint)
+            if (showHead) {
+                headPaint.textAlign = Paint.Align.CENTER
+                c.drawText(android.text.TextUtils.ellipsize(head, headPaint, colW, android.text.TextUtils.TruncateAt.END).toString(), px + colW / 2, safeTop + context.dpf(20), headPaint)
+            }
             var y = headH
             for (s in pages[pi].slices) {
                 val h = s.to - s.from
@@ -1385,7 +1532,15 @@ class PageView(context: Context, private val reader: ReaderScreen) : View(contex
                 if (first == page) lineRects(blocks[s.block], px, y - s.from, y, y + h)
                 y += h
             }
-            if (!focus) c.drawText("${pi + 1}", px + colW / 2, height - context.dpf(10), headPaint)
+            if (showFoot) {
+                if (!dual) {
+                    drawFooter(c, px, px + colW, reader.footerLeft, reader.footerRight, true, true)
+                } else if (k == 0) {
+                    drawFooter(c, px, px + colW, reader.footerLeft, "", true, false)
+                } else {
+                    drawFooter(c, px, px + colW, "", reader.footerRight, false, true)
+                }
+            }
         }
         if (dual) {
             boxPaint.style = Paint.Style.FILL

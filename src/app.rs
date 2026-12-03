@@ -427,8 +427,9 @@ impl eframe::App for AO3ReaderApp {
                                 });
                             }
                             AccountAction::SetCookie(cookie) => {
-                                self.client.set_cookie("_otw_remember_me", &cookie);
-                                self.config.session.remember_token = Some(cookie);
+                                let (sess, rem) = self.client.apply_cookie_input(&cookie);
+                                self.config.session.session_cookie = sess;
+                                self.config.session.remember_token = rem;
                                 self.config.session.is_logged_in = true;
                                 let _ = self.config.save();
                                 self.account_view.set_success("Session cookie saved successfully!".to_string());

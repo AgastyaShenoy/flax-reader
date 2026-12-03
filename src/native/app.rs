@@ -10,7 +10,7 @@ use super::book::Book;
 use super::catalog::{CatalogAction, CatalogScreen, Getting};
 use super::pdf::{LockedPdf, PdfScreen};
 use super::reader::{ReaderAction, ReaderScreen};
-use super::settings::{SettingsAction, SettingsCtx, SettingsScreen};
+use super::settings::{SettingsAction, SettingsCtx, SettingsScreen, SyncSnapshot};
 use super::ui::*;
 use super::worker::Worker;
 use crate::ao3::client::Ao3Client;
@@ -21,10 +21,15 @@ use crate::storage::export::WorkExporter;
 use crate::reader::typography::{FontFamilyChoice, TypographySettings};
 use crate::storage::config::AppConfig;
 use crate::storage::library::LibraryManager;
+use crate::storage::sync;
 use crate::updater::{check_for_updates, UpdateInfo, UpdateStatus, CURRENT_VERSION};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
+
+static DESKTOP_SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 const HEADER_H: f32 = 56.0;
 const TOAST_SECS: u64 = 4;
@@ -49,6 +54,7 @@ pub enum AppEvent {
     /// A story followed from a link: its feed, first listing and (for forum stories) the story.
     StoryFollowed(Result<(Feed, Listing, Option<Work>), String>),
     FeedPage(Result<Listing, String>),
+    FeedFiltered { key: String, page: u32, result: Result<Listing, String> },
     /// A page of a catalog (`url` is the page's address, or "search:…").
     CatalogPage { url: String, append: bool, result: Result<crate::sources::opds::Feed, String> },
     /// A book downloaded from a catalog, ready to save.
@@ -63,6 +69,10 @@ pub enum AppEvent {
     /// A page of AO3 comments for the reader (`key` is the chapter's AO3 id, or "").
     Comments { key: String, result: Result<crate::ao3::comments::CommentPage, String> },
     CommentPosted(Result<(), String>),
+    /// Cross-device WebDAV / LAN client sync finished.
+    SyncCompleted(Result<crate::storage::sync::SyncReport, String>),
+    /// Nearby Wi-Fi peers found via LAN discovery.
+    LanPeersDiscovered(Vec<crate::storage::sync::DiscoveredPeer>),
     /// A job with nothing to report.
     Done,
     /// A job that went wrong unexpectedly (a panic), with what it said.
@@ -78,6 +88,7 @@ pub enum Deferred {
     PickColor { text: bool, current: u32 },
     SaveFile { name: String, filter: &'static str, ext: &'static str, data: Vec<u8> },
     Open(String),
+    ImportSyncFile,
     /// Put text on the clipboard.
     Copy(String),
     Fullscreen(bool),
@@ -120,13 +131,15 @@ pub struct App {
     last_progress_save: Instant,
     library_screen: LibraryScreen,
     account: AccountScreen,
-    /// Cookie being verified with AO3 before it is saved.
-    pending_cookie: Option<String>,
+    /// Cookie pair being verified with AO3 before it is saved.
+    pending_cookie: Option<(Option<String>, Option<String>)>,
     /// The file being imported was opened with the app ("Open with"), so read it once it's in.
     open_imported: bool,
     /// The system's dark mode and high-contrast setting, kept up to date by the window.
     pub system_dark: bool,
     pub system_hc: bool,
+    lan_host: Option<sync::LanSyncHost>,
+    lan_dirty: Arc<AtomicBool>,
 }
 
 /// A file name that Windows accepts, from a work title.
@@ -142,6 +155,23 @@ fn file_name(title: &str, ext: &str) -> String {
 
 fn signed_in(s: &UserSession) -> bool {
     s.is_logged_in && (s.session_cookie.is_some() || s.remember_token.is_some())
+}
+
+fn local_ipv4_addrs() -> Vec<String> {
+    let mut out = Vec::new();
+    for probe in ["192.168.1.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(std::net::SocketAddr::V4(v4)) = sock.local_addr().map(|a| a) {
+                    let ip = v4.ip().to_string();
+                    if !v4.ip().is_loopback() && !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The font family the reader uses for the given typography settings.
@@ -200,6 +230,8 @@ impl App {
             open_imported: false,
             system_dark: true,
             system_hc: false,
+            lan_host: None,
+            lan_dirty: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -208,8 +240,18 @@ impl App {
         self.hwnd = hwnd.0 as usize;
         self.worker = Some(Worker::new(hwnd, AppEvent::Failed));
         self.slow_worker = Some(Worker::new(hwnd, AppEvent::Failed));
+        sync::ensure_device_id(&mut self.config);
         if self.config.check_updates_on_startup {
             self.check_updates();
+        }
+        if self.config.sync.webdav_auto_sync && !self.config.sync.webdav_url.trim().is_empty() {
+            self.run_webdav_sync(true);
+        }
+        if self.config.sync.lan_auto_sync {
+            self.start_lan_host(false, true);
+            if !self.config.sync.paired_peers.is_empty() {
+                self.run_lan_auto_sync();
+            }
         }
     }
 
@@ -365,6 +407,9 @@ impl App {
                     Err(e) => self.set_toast(format!("Couldn't load more: {e}")),
                 }
             }
+            AppEvent::FeedFiltered { key, page, result } => {
+                self.following.on_filtered_loaded(key, page, result);
+            }
             AppEvent::Epub { name, result: Ok(data) } => {
                 self.search.epub_done(None);
                 self.deferred.push(Deferred::SaveFile { name, filter: "EPUB e-book", ext: "epub", data });
@@ -438,10 +483,10 @@ impl App {
                 }
             }
             AppEvent::SessionUser(result) => {
-                let cookie = self.pending_cookie.take();
-                match (result, cookie) {
-                    (Ok(Some(name)), Some(cookie)) => {
-                        self.config.session = UserSession { username: Some(name.clone()), session_cookie: None, remember_token: Some(cookie), is_logged_in: true };
+                let cookies = self.pending_cookie.take();
+                match (result, cookies) {
+                    (Ok(Some(name)), Some((session_cookie, remember_token))) => {
+                        self.config.session = UserSession { username: Some(name.clone()), session_cookie, remember_token, is_logged_in: true };
                         let _ = self.config.save();
                         self.account.set_message(AO3, format!("Signed in as {name}."), false);
                         self.set_toast("Signed in to AO3");
@@ -455,6 +500,26 @@ impl App {
                         self.account.set_message(AO3, e, true);
                     }
                 }
+            }
+            AppEvent::SyncCompleted(result) => {
+                self.settings.sync.busy = None;
+                match result {
+                    Ok(report) => {
+                        self.settings.sync.error = None;
+                        self.reload_after_sync();
+                        if !report.summary.is_empty() {
+                            self.set_toast(report.summary);
+                        }
+                    }
+                    Err(e) => {
+                        self.settings.sync.error = Some(e.clone());
+                        self.set_toast(format!("Sync failed: {e}"));
+                    }
+                }
+            }
+            AppEvent::LanPeersDiscovered(peers) => {
+                self.settings.sync.discovering = false;
+                self.settings.sync.discovered = peers;
             }
         }
     }
@@ -481,6 +546,12 @@ impl App {
     /// A book opened with the app (its path on the command line, as "Open with" passes it):
     /// imported, then opened in the reader.
     pub fn open_file(&mut self, path: std::path::PathBuf) {
+        if path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("flaxsync")) {
+            self.tab = Tab::Settings;
+            self.settings.show_sync();
+            self.import_sync_file(path);
+            return;
+        }
         self.open_imported = true;
         self.import_file(path);
     }
@@ -506,6 +577,334 @@ impl App {
             Ok(path) => self.set_toast(format!("Saved {}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
             Err(e) => self.set_toast(format!("Couldn't save the file: {e}")),
         }
+    }
+
+    fn reload_after_sync(&mut self) {
+        self.config = AppConfig::load();
+        self.library = LibraryManager::new();
+        self.follows = FollowStore::load();
+        self.settings.reload_sync_fields(&self.config);
+        self.follow_system();
+    }
+
+    fn start_lan_host(&mut self, allow_pin_pairing: bool, quiet: bool) {
+        let _ = self.config.save();
+        let _ = self.library.save();
+        let _ = self.follows.save();
+        if let Some(mut old) = self.lan_host.take() {
+            old.stop();
+        }
+        sync::ensure_device_id(&mut self.config);
+        let dirty = self.lan_dirty.clone();
+        let hwnd = self.hwnd;
+        let dev_id = self.config.sync.device_id.clone();
+        let dev_name = self.config.sync.device_name.clone();
+        let handler: sync::LanHandler = Arc::new(move |op| {
+            let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+            let res = match op {
+                sync::LanOp::Sync(incoming) => {
+                    let mut cfg = AppConfig::load();
+                    let mut lib = LibraryManager::new();
+                    let mut fol = FollowStore::load();
+                    let apply_settings = cfg.sync.include_settings;
+                    sync::merge_payload(&incoming, &mut cfg, &mut lib, &mut fol, apply_settings)?;
+                    let out = sync::build_payload(&cfg, &lib, &fol, apply_settings);
+                    dirty.store(true, Ordering::Release);
+                    sync::encode_gzip(&out)
+                }
+                sync::LanOp::ListBooks => {
+                    let lib = LibraryManager::new();
+                    serde_json::to_vec(&sync::local_book_ids(&lib)).map_err(|e| e.to_string())
+                }
+                sync::LanOp::GetBook(id) => {
+                    let lib = LibraryManager::new();
+                    let b = sync::export_book_bundle(&lib, &id)?;
+                    serde_json::to_vec(&b).map_err(|e| e.to_string())
+                }
+                sync::LanOp::PutBook(_id, bytes) => {
+                    let b: sync::BookBundle = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid book data: {e}"))?;
+                    let mut lib = LibraryManager::new();
+                    sync::import_book_bundle(&mut lib, b)?;
+                    dirty.store(true, Ordering::Release);
+                    Ok(Vec::new())
+                }
+                sync::LanOp::LookupPeerSecret(peer_id) => {
+                    let cfg = AppConfig::load();
+                    Ok(cfg
+                        .sync
+                        .find_paired_peer(&peer_id)
+                        .and_then(|p| sync::decode_secret_b64(&p.pair_secret_b64).ok())
+                        .map(|s| s.to_vec())
+                        .unwrap_or_default())
+                }
+                sync::LanOp::SavePairedPeer {
+                    device_id,
+                    device_name,
+                    pair_secret_b64,
+                } => {
+                    let mut cfg = AppConfig::load();
+                    cfg.sync.upsert_paired_peer(&device_id, &device_name, "", &pair_secret_b64, Some(chrono::Utc::now()));
+                    let _ = cfg.save();
+                    dirty.store(true, Ordering::Release);
+                    Ok(Vec::new())
+                }
+            };
+            if hwnd != 0 {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(hwnd as *mut _)),
+                        super::worker::WM_APP_RESULT,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+            res
+        });
+        match sync::LanSyncHost::start(dev_id, dev_name, allow_pin_pairing, handler) {
+            Ok(host) => {
+                self.lan_host = Some(host);
+                if !quiet {
+                    self.settings.sync.error = None;
+                }
+            }
+            Err(e) => {
+                if !quiet {
+                    self.settings.sync.error = Some(e.clone());
+                    self.set_toast(format!("Couldn't start Wi-Fi sync: {e}"));
+                }
+            }
+        }
+    }
+
+    fn lan_sync_with_secret(
+        target: &str,
+        my_id: &str,
+        secret: &[u8; 32],
+        peer_id_hint: Option<&str>,
+    ) -> Result<sync::SyncReport, String> {
+        let (include_settings, include_books, local_payload) = {
+            let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+            let cfg = AppConfig::load();
+            let lib = LibraryManager::new();
+            let fol = FollowStore::load();
+            let inc_s = cfg.sync.include_settings;
+            let inc_b = cfg.sync.include_books_lan;
+            (inc_s, inc_b, sync::build_payload(&cfg, &lib, &fol, inc_s))
+        };
+        let peer_merged = sync::lan_exchange(target, my_id, secret, &local_payload)?;
+        let mut report = {
+            let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+            let mut cfg = AppConfig::load();
+            let mut lib = LibraryManager::new();
+            let mut fol = FollowStore::load();
+            let r = sync::merge_payload(&peer_merged, &mut cfg, &mut lib, &mut fol, include_settings)?;
+            let pid = peer_id_hint
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&peer_merged.device_id);
+            if let Some(p) = cfg.sync.paired_peers.iter_mut().find(|p| p.device_id == pid) {
+                p.last_addr = target.to_string();
+                p.last_synced = Some(chrono::Utc::now());
+                if !peer_merged.device_name.trim().is_empty() {
+                    p.device_name = peer_merged.device_name.clone();
+                }
+                let _ = cfg.save();
+            }
+            r
+        };
+        if include_books {
+            if let Ok(peer_books) = sync::lan_list_books(target, my_id, secret) {
+                let (to_download, to_upload) = {
+                    let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+                    let lib = LibraryManager::new();
+                    let mine: std::collections::HashSet<String> = sync::local_book_ids(&lib).into_iter().collect();
+                    let dl: Vec<String> = peer_books
+                        .iter()
+                        .filter(|id| !mine.contains(*id) && lib.get_entry(id).is_some_and(|e| !e.local_file_exists))
+                        .cloned()
+                        .collect();
+                    let ul: Vec<String> = mine.into_iter().filter(|id| !peer_books.contains(id)).collect();
+                    (dl, ul)
+                };
+                for id in to_download {
+                    if let Ok(bundle) = sync::lan_fetch_book(target, my_id, secret, &id) {
+                        let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+                        let mut lib = LibraryManager::new();
+                        if sync::import_book_bundle(&mut lib, bundle).is_ok() {
+                            report.books_copied += 1;
+                        }
+                    }
+                }
+                for id in to_upload {
+                    let bundle = {
+                        let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+                        let lib = LibraryManager::new();
+                        sync::export_book_bundle(&lib, &id)
+                    };
+                    if let Ok(bundle) = bundle {
+                        if sync::lan_push_book(target, my_id, secret, &id, &bundle).is_ok() {
+                            report.books_copied += 1;
+                        }
+                    }
+                }
+                if report.books_copied > 0 {
+                    report.refresh_summary();
+                    let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+                    let mut cfg = AppConfig::load();
+                    cfg.sync.last_sync_summary = report.summary.clone();
+                    let _ = cfg.save();
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn run_lan_auto_sync(&self) {
+        self.run_job(move || {
+            let (my_id, paired) = {
+                let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+                let cfg = AppConfig::load();
+                (cfg.sync.device_id.clone(), cfg.sync.paired_peers.clone())
+            };
+            let peers = sync::discover_lan_peers(&paired, &my_id, 1200);
+            for p in peers.into_iter().filter(|p| p.is_paired) {
+                if let Some(saved) = paired.iter().find(|s| s.device_id == p.device_id) {
+                    if let Ok(secret) = sync::decode_secret_b64(&saved.pair_secret_b64) {
+                        if let Ok(report) = Self::lan_sync_with_secret(&p.addr, &my_id, &secret, Some(&p.device_id)) {
+                            return AppEvent::SyncCompleted(Ok(report));
+                        }
+                    }
+                }
+            }
+            AppEvent::Done
+        });
+    }
+
+    fn run_lan_sync_job(&mut self, target: String, pin: Option<String>, peer_id_hint: Option<String>, secret_b64: Option<String>) {
+        let _ = self.config.save();
+        let _ = self.library.save();
+        let _ = self.follows.save();
+        self.settings.sync.busy = Some(format!("Syncing with {target}…"));
+        self.settings.sync.error = None;
+        self.run_job(move || {
+            let (my_id, my_name) = {
+                let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+                let mut cfg = AppConfig::load();
+                sync::ensure_device_id(&mut cfg);
+                (cfg.sync.device_id.clone(), cfg.sync.device_name.clone())
+            };
+            let (secret, pid) = if let Some(b64) = secret_b64 {
+                match sync::decode_secret_b64(&b64) {
+                    Ok(s) => (s, peer_id_hint),
+                    Err(e) => return AppEvent::SyncCompleted(Err(e)),
+                }
+            } else {
+                let pin_str = pin.unwrap_or_default();
+                match sync::lan_pair(&target, &pin_str, &my_id, &my_name) {
+                    Ok(mut paired) => {
+                        paired.last_addr = target.clone();
+                        let s = match sync::decode_secret_b64(&paired.pair_secret_b64) {
+                            Ok(s) => s,
+                            Err(e) => return AppEvent::SyncCompleted(Err(e)),
+                        };
+                        let pid = paired.device_id.clone();
+                        let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+                        let mut cfg = AppConfig::load();
+                        cfg.sync.upsert_paired_peer(
+                            &paired.device_id,
+                            &paired.device_name,
+                            &paired.last_addr,
+                            &paired.pair_secret_b64,
+                            paired.last_synced,
+                        );
+                        let _ = cfg.save();
+                        (s, Some(pid))
+                    }
+                    Err(e) => return AppEvent::SyncCompleted(Err(e)),
+                }
+            };
+            match Self::lan_sync_with_secret(&target, &my_id, &secret, pid.as_deref()) {
+                Ok(report) => AppEvent::SyncCompleted(Ok(report)),
+                Err(e) => AppEvent::SyncCompleted(Err(e)),
+            }
+        });
+    }
+
+    pub fn import_sync_file(&mut self, path: std::path::PathBuf) {
+        let res = std::fs::read(&path)
+            .map_err(|e| format!("Couldn't read sync file: {e}"))
+            .and_then(|bytes| sync::decode_bytes(&bytes))
+            .and_then(|payload| {
+                let apply_settings = self.config.sync.include_settings;
+                sync::merge_payload(&payload, &mut self.config, &mut self.library, &mut self.follows, apply_settings)
+            });
+        match res {
+            Ok(report) => {
+                self.settings.sync.error = None;
+                self.settings.reload_sync_fields(&self.config);
+                self.follow_system();
+                self.set_toast(report.summary);
+            }
+            Err(e) => {
+                self.settings.sync.error = Some(e.clone());
+                self.set_toast(format!("Couldn't import sync file: {e}"));
+            }
+        }
+    }
+
+    fn run_webdav_sync(&mut self, quiet: bool) {
+        let _ = self.config.save();
+        let _ = self.library.save();
+        let _ = self.follows.save();
+        let (url, user, pass, include_settings) = {
+            let sc = &self.config.sync;
+            (sc.webdav_url.clone(), sc.webdav_user.clone(), sc.webdav_pass.clone(), sc.include_settings)
+        };
+        if url.trim().is_empty() {
+            if !quiet {
+                self.settings.sync.error = Some("Enter your WebDAV folder URL first.".into());
+            }
+            return;
+        }
+        if !quiet {
+            self.settings.sync.busy = Some("Syncing with WebDAV…".into());
+            self.settings.sync.error = None;
+        }
+        self.run_job(move || {
+            let remote = match sync::webdav_fetch(&url, &user, &pass) {
+                Ok(r) => r,
+                Err(e) => return AppEvent::SyncCompleted(Err(e)),
+            };
+            let res = {
+                let _lock = DESKTOP_SYNC_LOCK.lock().unwrap();
+                let mut cfg = AppConfig::load();
+                let mut lib = LibraryManager::new();
+                let mut fol = FollowStore::load();
+                let mut report = match &remote {
+                    Some(inc) => match sync::merge_payload(inc, &mut cfg, &mut lib, &mut fol, include_settings) {
+                        Ok(r) => r,
+                        Err(e) => return AppEvent::SyncCompleted(Err(e)),
+                    },
+                    None => {
+                        let mut r = sync::SyncReport::default();
+                        r.refresh_summary();
+                        r
+                    }
+                };
+                let outgoing = sync::build_payload(&cfg, &lib, &fol, include_settings);
+                if let Err(e) = sync::webdav_push(&url, &user, &pass, &outgoing) {
+                    return AppEvent::SyncCompleted(Err(e));
+                }
+                if remote.is_none() {
+                    report.summary = format!("Uploaded {} works to WebDAV", outgoing.entries.len());
+                }
+                cfg.sync.last_synced = Some(chrono::Utc::now());
+                cfg.sync.last_sync_summary = report.summary.clone();
+                let _ = cfg.save();
+                Ok(report)
+            };
+            AppEvent::SyncCompleted(res)
+        });
     }
 
     fn open_loaded(&mut self, work: Work) {
@@ -700,6 +1099,12 @@ impl App {
 
     pub fn on_close(&mut self) {
         self.save_progress();
+        for kind in self.following.left() {
+            let _ = self.follows.mark_read(Scope::Kind(kind));
+        }
+        if let Some(mut host) = self.lan_host.take() {
+            host.stop();
+        }
         if self.config_dirty_since.take().is_some() {
             let _ = self.config.save();
         }
@@ -758,6 +1163,9 @@ impl App {
     }
 
     pub fn frame(&mut self, ui: &mut Ui) {
+        if self.lan_dirty.swap(false, Ordering::AcqRel) {
+            self.reload_after_sync();
+        }
         let (w, h) = ui.size;
         let c = ui.c;
         ui.g.clear(c.bg);
@@ -766,7 +1174,9 @@ impl App {
             self.reader_frame(ui, Rect::new(0.0, 0.0, w, h));
         }
         if self.tab != Tab::Following {
-            self.following.left();
+            for kind in self.following.left() {
+                let _ = self.follows.mark_read(Scope::Kind(kind));
+            }
         }
         if self.tab != Tab::Reader {
             let body = Rect::new(0.0, HEADER_H, w, (h - HEADER_H).max(0.0));
@@ -830,8 +1240,9 @@ impl App {
             (icons::SETTINGS, "Settings"),
         ];
         let mut tabs = vec![Tab::Library, Tab::Browse, Tab::Following, Tab::Account, Tab::Settings];
-        // New works from follows show as a badge on Following.
-        let mut badges = vec![0, 0, self.follows.unread_total(), 0, 0];
+        // New works from follows show as a badge on Following (hidden while already on Following).
+        let following_badge = if self.tab == Tab::Following { 0 } else { self.follows.unread_total() };
+        let mut badges = vec![0, 0, following_badge, 0, 0];
         if self.reader.is_some() {
             items.insert(0, (icons::READING, "Reading"));
             tabs.insert(0, Tab::Reader);
@@ -1085,6 +1496,14 @@ impl App {
                     let client = self.client.clone();
                     self.run_job(move || AppEvent::FeedPage(client.feed(&feed, page)));
                 }
+                BrowseAction::FeedFiltered { key, feed, filter, page } => {
+                    let client = self.client.clone();
+                    self.run_job(move || AppEvent::FeedFiltered {
+                        key,
+                        page,
+                        result: client.feed_filtered(&feed, &filter, page),
+                    });
+                }
                 BrowseAction::OpenUrl(url) => self.deferred.push(Deferred::Open(url)),
                 BrowseAction::LookUp(id) => {
                     let client = self.client.clone();
@@ -1136,8 +1555,8 @@ impl App {
                     self.run_job(move || AppEvent::Login(client.login(&username, &password)));
                 }
                 AccountAction::ApplyCookie(cookie) => {
-                    self.client.set_cookie("_otw_remember_me", &cookie);
-                    self.pending_cookie = Some(cookie);
+                    let pair = self.client.apply_cookie_input(&cookie);
+                    self.pending_cookie = Some(pair);
                     let client = self.client.clone();
                     self.run_job(move || AppEvent::SessionUser(client.current_user()));
                 }
@@ -1188,6 +1607,17 @@ impl App {
         if self.font_families.is_none() && self.settings.needs_fonts() {
             self.font_families = Some(ui.g.system_font_families());
         }
+        let sync_snap = match &self.lan_host {
+            Some(h) if h.is_running() => SyncSnapshot {
+                lan_running: true,
+                lan_pairing_open: h.pairing_open,
+                lan_port: Some(h.port),
+                lan_pin: if h.pairing_open { Some(h.pin.clone()) } else { None },
+                lan_ips: local_ipv4_addrs(),
+                lan_last_event: h.last_event.lock().map(|x| x.clone()).unwrap_or_default(),
+            },
+            _ => SyncSnapshot::default(),
+        };
         let storage_dir = AppConfig::get_app_dir();
         let mut ctx = SettingsCtx {
             system_dark: self.system_dark,
@@ -1195,6 +1625,7 @@ impl App {
             update: &self.update_status,
             fonts: self.font_families.as_deref().unwrap_or(&[]),
             storage_dir: storage_dir.to_string_lossy().into_owned(),
+            sync: sync_snap,
         };
         let actions = self.settings.frame(ui, body, &mut ctx);
         for a in actions {
@@ -1202,6 +1633,15 @@ impl App {
                 SettingsAction::ConfigChanged => {
                     self.follow_system();
                     self.mark_config_dirty();
+                    if self.config.sync.lan_auto_sync {
+                        if self.lan_host.as_ref().is_none_or(|h| !h.is_running()) {
+                            self.start_lan_host(false, true);
+                        }
+                    } else if self.lan_host.as_ref().is_some_and(|h| !h.pairing_open) {
+                        if let Some(mut host) = self.lan_host.take() {
+                            host.stop();
+                        }
+                    }
                 }
                 SettingsAction::PickColor(text) => {
                     let current = if text { self.config.custom_text } else { self.config.custom_bg };
@@ -1222,6 +1662,110 @@ impl App {
                     let n = self.library.clear_downloads();
                     self.set_toast(format!("Cleared {n} downloaded works. They download again when you open them."));
                 }
+                SettingsAction::CopyText(txt) => {
+                    self.deferred.push(Deferred::Copy(txt));
+                    self.set_toast("Copied address & PIN");
+                }
+                SettingsAction::SyncSaveConfig {
+                    device_name,
+                    include_settings,
+                    include_books_lan,
+                    webdav_url,
+                    webdav_user,
+                    webdav_pass,
+                    webdav_auto_sync,
+                } => {
+                    let name = device_name.trim();
+                    if !name.is_empty() {
+                        self.config.sync.device_name = name.to_string();
+                    }
+                    self.config.sync.include_settings = include_settings;
+                    self.config.sync.include_books_lan = include_books_lan;
+                    self.config.sync.webdav_url = webdav_url.trim().to_string();
+                    self.config.sync.webdav_user = webdav_user.trim().to_string();
+                    if let Some(pw) = webdav_pass {
+                        self.config.sync.webdav_pass = pw;
+                    }
+                    self.config.sync.webdav_auto_sync = webdav_auto_sync;
+                    self.settings.sync.webdav_pass.clear();
+                    let _ = self.config.save();
+                    self.settings.reload_sync_fields(&self.config);
+                    self.set_toast("Sync settings saved");
+                }
+                SettingsAction::SyncLanStart => {
+                    self.start_lan_host(true, false);
+                }
+                SettingsAction::SyncLanStop => {
+                    if let Some(mut host) = self.lan_host.take() {
+                        host.stop();
+                    }
+                    if self.config.sync.lan_auto_sync {
+                        self.start_lan_host(false, true);
+                        self.set_toast("Closed PIN pairing (still listening quietly for paired devices)");
+                    } else {
+                        self.set_toast("Stopped Wi-Fi sync");
+                    }
+                }
+                SettingsAction::SyncLanDiscover => {
+                    let my_id = self.config.sync.device_id.clone();
+                    let paired = self.config.sync.paired_peers.clone();
+                    self.run_job(move || {
+                        let peers = sync::discover_lan_peers(&paired, &my_id, 1300);
+                        AppEvent::LanPeersDiscovered(peers)
+                    });
+                }
+                SettingsAction::SyncLanConnect { addr, pin } => {
+                    match sync::parse_lan_target(&addr, &pin) {
+                        Ok((target, clean_pin)) => {
+                            self.run_lan_sync_job(target, Some(clean_pin), None, None);
+                        }
+                        Err(e) => {
+                            self.settings.sync.error = Some(e);
+                        }
+                    }
+                }
+                SettingsAction::SyncLanSyncPeer { device_id, addr } => {
+                    let secret_b64 = self
+                        .config
+                        .sync
+                        .find_paired_peer(&device_id)
+                        .map(|p| p.pair_secret_b64.clone());
+                    match (secret_b64, sync::normalize_lan_addr(&addr)) {
+                        (Some(b64), Ok(target)) => {
+                            self.run_lan_sync_job(target, None, Some(device_id), Some(b64));
+                        }
+                        (None, _) => {
+                            self.settings.sync.error = Some("This device is no longer paired.".into());
+                        }
+                        (_, Err(e)) => {
+                            self.settings.sync.error = Some(e);
+                        }
+                    }
+                }
+                SettingsAction::SyncLanUnpairPeer(device_id) => {
+                    if self.config.sync.remove_paired_peer(&device_id) {
+                        let _ = self.config.save();
+                        for p in &mut self.settings.sync.discovered {
+                            if p.device_id == device_id {
+                                p.is_paired = false;
+                            }
+                        }
+                        self.set_toast("Removed paired device");
+                    }
+                }
+                SettingsAction::SyncWebDavNow => self.run_webdav_sync(false),
+                SettingsAction::SyncExportFile => {
+                    sync::ensure_device_id(&mut self.config);
+                    let payload = sync::build_payload(&self.config, &self.library, &self.follows, self.config.sync.include_settings);
+                    match sync::encode_gzip(&payload) {
+                        Ok(data) => {
+                            let name = format!("flax-backup-{}.flaxsync", chrono::Local::now().format("%Y%m%d"));
+                            self.deferred.push(Deferred::SaveFile { name, filter: "Flax Sync file", ext: "flaxsync", data });
+                        }
+                        Err(e) => self.settings.sync.error = Some(e),
+                    }
+                }
+                SettingsAction::SyncImportFile => self.deferred.push(Deferred::ImportSyncFile),
             }
         }
     }

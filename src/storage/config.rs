@@ -31,8 +31,189 @@ fn default_custom_text() -> u32 {
     0x282420
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PairedPeer {
+    pub device_id: String,
+    pub device_name: String,
+    pub last_addr: String,
+    pub pair_secret_b64: String,
+    pub last_synced: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    pub device_id: String,
+    pub device_name: String,
+    pub include_settings: bool,
+    pub include_books_lan: bool,
+    pub lan_auto_sync: bool,
+    pub paired_peers: Vec<PairedPeer>,
+    pub webdav_url: String,
+    pub webdav_user: String,
+    pub webdav_pass: String,
+    pub webdav_auto_sync: bool,
+    pub last_synced: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_sync_summary: String,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            device_id: String::new(),
+            device_name: "My Device".into(),
+            include_settings: true,
+            include_books_lan: true,
+            lan_auto_sync: true,
+            paired_peers: Vec::new(),
+            webdav_url: String::new(),
+            webdav_user: String::new(),
+            webdav_pass: String::new(),
+            webdav_auto_sync: false,
+            last_synced: None,
+            last_sync_summary: String::new(),
+        }
+    }
+}
+
+impl SyncConfig {
+    pub fn upsert_paired_peer(
+        &mut self,
+        device_id: &str,
+        device_name: &str,
+        last_addr: &str,
+        pair_secret_b64: &str,
+        last_synced: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        if device_id.trim().is_empty() || pair_secret_b64.trim().is_empty() {
+            return;
+        }
+        if let Some(p) = self.paired_peers.iter_mut().find(|p| p.device_id == device_id) {
+            if !device_name.trim().is_empty() {
+                p.device_name = device_name.trim().to_string();
+            }
+            if !last_addr.trim().is_empty() {
+                p.last_addr = last_addr.trim().to_string();
+            }
+            p.pair_secret_b64 = pair_secret_b64.to_string();
+            if last_synced.is_some() {
+                p.last_synced = last_synced;
+            }
+        } else {
+            self.paired_peers.push(PairedPeer {
+                device_id: device_id.to_string(),
+                device_name: device_name.trim().to_string(),
+                last_addr: last_addr.trim().to_string(),
+                pair_secret_b64: pair_secret_b64.to_string(),
+                last_synced,
+            });
+        }
+    }
+
+    pub fn remove_paired_peer(&mut self, device_id: &str) -> bool {
+        let before = self.paired_peers.len();
+        self.paired_peers.retain(|p| p.device_id != device_id);
+        self.paired_peers.len() != before
+    }
+
+    pub fn find_paired_peer(&self, device_id: &str) -> Option<&PairedPeer> {
+        self.paired_peers.iter().find(|p| p.device_id == device_id)
+    }
+}
+
 fn rgb(c: u32) -> Rgb {
     Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MutedFilters {
+    pub tags: Vec<String>,
+    pub authors: Vec<String>,
+    pub works: Vec<String>,
+    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl MutedFilters {
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.authors.is_empty() && self.works.is_empty()
+    }
+
+    pub fn add(&mut self, kind: &str, value: &str) -> bool {
+        let v = value.trim();
+        if v.is_empty() {
+            return false;
+        }
+        let target = match kind {
+            "author" => &mut self.authors,
+            "work" => &mut self.works,
+            _ => &mut self.tags,
+        };
+        if target.iter().any(|x| x.eq_ignore_ascii_case(v)) {
+            return false;
+        }
+        target.push(v.to_string());
+        self.updated_at = Some(chrono::Utc::now());
+        true
+    }
+
+    pub fn remove(&mut self, kind: &str, value: &str) -> bool {
+        let v = value.trim();
+        let target = match kind {
+            "author" => &mut self.authors,
+            "work" => &mut self.works,
+            _ => &mut self.tags,
+        };
+        let before = target.len();
+        target.retain(|x| !x.eq_ignore_ascii_case(v));
+        if target.len() != before {
+            self.updated_at = Some(chrono::Utc::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns a human-readable mute reason if `meta` matches any muted work, author, or tag.
+    pub fn match_reason(&self, meta: &crate::ao3::models::WorkMeta) -> Option<String> {
+        if self.works.iter().any(|w| w.trim() == meta.id) {
+            return Some("Hidden work".to_string());
+        }
+        for muted_author in &self.authors {
+            let needle = muted_author.trim();
+            if !needle.is_empty() && meta.authors.iter().any(|a| a.eq_ignore_ascii_case(needle)) {
+                return Some(format!("Muted author: {needle}"));
+            }
+        }
+        for muted_tag in &self.tags {
+            let needle = muted_tag.trim();
+            if needle.is_empty() {
+                continue;
+            }
+            let hit = meta
+                .fandoms
+                .iter()
+                .chain(meta.relationships.iter())
+                .chain(meta.characters.iter())
+                .chain(meta.warnings.iter())
+                .chain(meta.freeform_tags.iter())
+                .any(|t| t.eq_ignore_ascii_case(needle));
+            if hit {
+                return Some(format!("Muted tag: {needle}"));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SavedSearch {
+    pub id: String,
+    pub name: String,
+    pub query: crate::ao3::search::SearchQuery,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +271,21 @@ pub struct AppConfig {
     /// it was maximised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<([i32; 4], bool)>,
+    /// Cross-device sync preferences and WebDAV settings.
+    #[serde(default)]
+    pub sync: SyncConfig,
+    /// Global muted tags, authors, and work IDs.
+    #[serde(default)]
+    pub muted: MutedFilters,
+    /// Saved AO3 search presets (usable from Search and Following).
+    #[serde(default)]
+    pub saved_searches: Vec<SavedSearch>,
+    /// Tombstones for deleted saved searches so sync doesn't resurrect them.
+    #[serde(default)]
+    pub deleted_saved_searches: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+    /// Show kudos-to-hits percentage badge on AO3 blurbs.
+    #[serde(default)]
+    pub show_kudos_ratio: bool,
 }
 
 impl Default for AppConfig {
@@ -119,6 +315,11 @@ impl Default for AppConfig {
             catalogs: Vec::new(),
             forum_accounts: Vec::new(),
             window: None,
+            sync: SyncConfig::default(),
+            muted: MutedFilters::default(),
+            saved_searches: Vec::new(),
+            deleted_saved_searches: std::collections::HashMap::new(),
+            show_kudos_ratio: false,
         }
     }
 }

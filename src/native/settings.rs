@@ -10,6 +10,7 @@ use crate::reader::rich_text::word_start_spans;
 use crate::reader::theme::{ReaderThemeType, Rgb, ThemePalette};
 use crate::reader::typography::{FontFamilyChoice, PageLayoutMode, ReadingMode, TextAlignment};
 use crate::storage::config::AppConfig;
+use crate::storage::sync::ensure_device_id;
 use crate::updater::{UpdateStatus, CURRENT_VERSION, DISCORD_INVITE, GITHUB_REPO};
 
 const MAX_W: f32 = 960.0;
@@ -32,6 +33,32 @@ pub enum SettingsAction {
     CatalogsChanged,
     /// Go to the Account page (signing in to AO3).
     Account,
+    /// Cross-device Sync actions (LAN Wi-Fi, WebDAV, .flaxsync files).
+    SyncSaveConfig {
+        device_name: String,
+        include_settings: bool,
+        include_books_lan: bool,
+        webdav_url: String,
+        webdav_user: String,
+        webdav_pass: Option<String>,
+        webdav_auto_sync: bool,
+    },
+    SyncLanStart,
+    SyncLanStop,
+    SyncLanDiscover,
+    SyncLanConnect {
+        addr: String,
+        pin: String,
+    },
+    SyncLanSyncPeer {
+        device_id: String,
+        addr: String,
+    },
+    SyncLanUnpairPeer(String),
+    SyncWebDavNow,
+    SyncExportFile,
+    SyncImportFile,
+    CopyText(String),
 }
 
 /// The Import page's progress.
@@ -43,6 +70,32 @@ pub struct ImportState {
     pub done: Option<(String, String)>,
 }
 
+#[derive(Default, Clone)]
+pub struct SyncSnapshot {
+    pub lan_running: bool,
+    pub lan_pairing_open: bool,
+    pub lan_port: Option<u16>,
+    pub lan_pin: Option<String>,
+    pub lan_ips: Vec<String>,
+    pub lan_last_event: String,
+}
+
+#[derive(Default)]
+pub struct SyncState {
+    pub loaded: bool,
+    pub device_name: String,
+    pub peer_addr: String,
+    pub peer_pin: String,
+    pub webdav_url: String,
+    pub webdav_user: String,
+    pub webdav_pass: String,
+    pub busy: Option<String>,
+    pub error: Option<String>,
+    pub discovered: Vec<crate::storage::sync::DiscoveredPeer>,
+    pub discovering: bool,
+    pub auto_scanned: bool,
+}
+
 pub struct SettingsCtx<'a> {
     /// Windows is in dark mode (for "Match Windows").
     pub system_dark: bool,
@@ -50,6 +103,7 @@ pub struct SettingsCtx<'a> {
     pub update: &'a UpdateStatus,
     pub fonts: &'a [String],
     pub storage_dir: String,
+    pub sync: SyncSnapshot,
 }
 
 #[derive(Default)]
@@ -61,16 +115,18 @@ pub struct SettingsScreen {
     ui_font_query: String,
     confirm_clear: bool,
     pub import: ImportState,
+    pub sync: SyncState,
 }
 
 /// The categories, most used first: (icon, name, what's in it).
-const TABS: [(&str, &str, &str); 9] = [
+const TABS: [(&str, &str, &str); 10] = [
     (icons::COLOR, "Appearance", "Colour themes, and your own colours."),
     (icons::FONT, "Text", "The font, size and spacing of text in books."),
     (icons::READING, "Reading", "Pages or scrolling, what chapters show, and reading speed."),
     (icons::ACCESSIBILITY, "Accessibility", "Reading aids, easier text, colour and reading aloud."),
     (icons::LIBRARY, "Library & files", "Bring in books you have, save works as files, and storage."),
     (icons::GLOBE, "Sources", "Where books come from: AO3, Project Gutenberg and your catalogues."),
+    (icons::SYNC, "Sync", "Sync your library, progress, highlights and settings across devices."),
     (icons::UPDATE, "Updates", "New versions of Flax Reader."),
     (icons::KEYBOARD, "Shortcuts", "Keys for reading and getting around."),
     (icons::INFO, "About", "Flax Reader, its community, privacy and credits."),
@@ -79,8 +135,9 @@ const TAB_THEMES: usize = 0;
 const TAB_TYPOGRAPHY: usize = 1;
 const TAB_IMPORT: usize = 4;
 const TAB_SOURCES: usize = 5;
-const TAB_UPDATES: usize = 6;
-const TAB_ABOUT: usize = 8;
+const TAB_SYNC: usize = 6;
+const TAB_UPDATES: usize = 7;
+const TAB_ABOUT: usize = 9;
 /// Wide enough for the categories down the side.
 const SIDEBAR_MIN: f32 = 900.0;
 const SIDEBAR_W: f32 = 224.0;
@@ -154,8 +211,19 @@ impl SettingsScreen {
         self.tab = TAB_IMPORT;
     }
 
+    pub fn show_sync(&mut self) {
+        self.tab = TAB_SYNC;
+    }
+
     pub fn show_sources(&mut self) {
         self.tab = TAB_SOURCES;
+    }
+
+    pub fn reload_sync_fields(&mut self, cfg: &AppConfig) {
+        self.sync.device_name = cfg.sync.device_name.clone();
+        self.sync.webdav_url = cfg.sync.webdav_url.clone();
+        self.sync.webdav_user = cfg.sync.webdav_user.clone();
+        self.sync.loaded = true;
     }
 
     pub fn frame(&mut self, ui: &mut Ui, body: Rect, ctx: &mut SettingsCtx) -> Vec<SettingsAction> {
@@ -206,9 +274,10 @@ impl SettingsScreen {
                 2 => self.reading_tab(ui, &mut col, ctx, &mut out),
                 3 => self.accessibility_tab(ui, &mut col, ctx, &mut out),
                 TAB_IMPORT => self.library_tab(ui, &mut col, ctx, &mut out),
-                5 => self.sources_tab(ui, &mut col, ctx, &mut out),
+                TAB_SOURCES => self.sources_tab(ui, &mut col, ctx, &mut out),
+                TAB_SYNC => self.sync_tab(ui, &mut col, ctx, &mut out),
                 TAB_UPDATES => self.updates_tab(ui, &mut col, ctx, &mut out),
-                7 => self.shortcuts_tab(ui, &mut col),
+                8 => self.shortcuts_tab(ui, &mut col),
                 _ => self.about_tab(ui, &mut col, &mut out),
             }
             col.y + 32.0 - y0
@@ -973,6 +1042,317 @@ impl SettingsScreen {
 
         Self::section(ui, col, "Dictionary");
         Self::row(ui, col, "Looking up words", "Double-click a word in a book (or select up to three), then Define. Definitions come from Wiktionary, so this needs the internet.", 0.0, 0.0);
+    }
+
+    fn sync_tab(&mut self, ui: &mut Ui, col: &mut Col, ctx: &mut SettingsCtx, out: &mut Vec<SettingsAction>) {
+        let c = ui.c;
+        ensure_device_id(ctx.config);
+        if !self.sync.loaded {
+            self.reload_sync_fields(ctx.config);
+        }
+
+        if let Some(msg) = self.sync.busy.clone() {
+            let r = col.take(50.0);
+            col.gap(6.0);
+            ui.card(r);
+            ui.spinner(r.x + 24.0, r.y + 25.0, 8.0);
+            ui.text(&msg, &TextStyle::ui(13.5).semibold(), r.x + 44.0, r.y + 15.0, c.text);
+        }
+        if let Some(err) = self.sync.error.clone() {
+            let t = ui.measure(&err, &TextStyle::ui(13.0), TextOpts::wrap(col.w - 58.0).line_height(1.35));
+            let r = col.take(t.h + 50.0);
+            col.gap(6.0);
+            ui.notice(r, "Sync didn't finish");
+            ui.g.draw_text(t, r.x + 40.0, r.y + 34.0, c.text.alpha(0.85));
+        }
+
+        // ---- 1. This device & options ----
+        Self::section(ui, col, "This device");
+        let short_id = ctx.config.sync.device_id.chars().take(8).collect::<String>();
+        let last_sub = match (ctx.config.sync.last_synced, ctx.config.sync.last_sync_summary.trim()) {
+            (Some(dt), s) if !s.is_empty() => format!("Last synced {} · {} (ID {})", dt.format("%Y-%m-%d %H:%M"), s, short_id),
+            (Some(dt), _) => format!("Last synced {} (ID {})", dt.format("%Y-%m-%d %H:%M"), short_id),
+            (None, _) => format!("Not synced yet on this PC (Device ID {}).", short_id),
+        };
+        Self::row(ui, col, "Sync status", &last_sub, 0.0, 0.0);
+
+        let dev_card = col.take(56.0);
+        col.gap(4.0);
+        ui.card(dev_card);
+        let save_w = ui.button_width("Save", None).max(88.0);
+        let name_in = Rect::new(dev_card.x + 16.0, dev_card.y + 11.0, dev_card.w - save_w - 42.0, 34.0);
+        let name_resp = ui.text_input(id("sync-dev-name"), name_in, &mut self.sync.device_name, "Device name (e.g. Windows PC)", false);
+        if ui.button_ex(id("sync-dev-save"), Rect::new(name_in.right() + 10.0, dev_card.y + 11.0, save_w, 34.0), "Save", None, ButtonKind::Secondary, true) || name_resp.submitted {
+            out.push(SettingsAction::SyncSaveConfig {
+                device_name: self.sync.device_name.clone(),
+                include_settings: ctx.config.sync.include_settings,
+                include_books_lan: ctx.config.sync.include_books_lan,
+                webdav_url: self.sync.webdav_url.clone(),
+                webdav_user: self.sync.webdav_user.clone(),
+                webdav_pass: (!self.sync.webdav_pass.is_empty()).then(|| self.sync.webdav_pass.clone()),
+                webdav_auto_sync: ctx.config.sync.webdav_auto_sync,
+            });
+        }
+
+        let mut changed = false;
+        changed |= Self::toggle_row(
+            ui,
+            col,
+            "sync-inc-settings",
+            "Sync appearance & reading settings",
+            "Share themes, fonts, margins and reading options (never accounts or cookies).",
+            &mut ctx.config.sync.include_settings,
+        );
+        changed |= Self::toggle_row(
+            ui,
+            col,
+            "sync-inc-books",
+            "Copy imported EPUBs & PDFs over Wi-Fi",
+            "Transfer local books automatically during Local Wi-Fi sync.",
+            &mut ctx.config.sync.include_books_lan,
+        );
+        changed |= Self::toggle_row(
+            ui,
+            col,
+            "sync-lan-auto",
+            "Auto-sync with paired devices on Wi-Fi",
+            "Quietly accept & sync with paired devices on the same Wi-Fi without exposing a PIN.",
+            &mut ctx.config.sync.lan_auto_sync,
+        );
+        if changed {
+            out.push(SettingsAction::ConfigChanged);
+        }
+
+        // ---- 2. Local Wi-Fi sync ----
+        Self::section(ui, col, "Local Wi-Fi sync");
+        if !self.sync.auto_scanned {
+            self.sync.auto_scanned = true;
+            self.sync.discovering = true;
+            out.push(SettingsAction::SyncLanDiscover);
+        }
+        if !ctx.sync.lan_running {
+            let r = Self::row(
+                ui,
+                col,
+                "Share directly on your Wi-Fi",
+                "Sync with Flax Reader on your phone or another PC on the same network with a 6-digit PIN.",
+                180.0,
+                34.0,
+            );
+            if ui.button_ex(id("sync-lan-start"), r, "Start Wi-Fi sync", Some(icons::SYNC), ButtonKind::Primary, true) {
+                out.push(SettingsAction::SyncLanStart);
+            }
+        } else if !ctx.sync.lan_pairing_open {
+            let r = Self::row(
+                ui,
+                col,
+                "Listening quietly for paired devices",
+                "Paired phones or PCs on your Wi-Fi can sync with 1 click. Click to open a 6-digit PIN for a new device.",
+                180.0,
+                34.0,
+            );
+            if ui.button_ex(id("sync-lan-start"), r, "Pair a new device", Some(icons::SYNC), ButtonKind::Primary, true) {
+                out.push(SettingsAction::SyncLanStart);
+            }
+        } else {
+            let port = ctx.sync.lan_port.unwrap_or(47391);
+            let pin = ctx.sync.lan_pin.clone().unwrap_or_default();
+            let spaced_pin = if pin.len() == 6 { format!("{} {}", &pin[..3], &pin[3..]) } else { pin.clone() };
+            let primary_ip = ctx.sync.lan_ips.first().cloned().unwrap_or_else(|| "127.0.0.1".into());
+            let share_token = format!("{primary_ip}:{port}/{pin}");
+            let addrs = if ctx.sync.lan_ips.is_empty() {
+                format!("Port {port} (check Wi-Fi connection)")
+            } else {
+                ctx.sync.lan_ips.iter().map(|ip| format!("{ip}:{port}")).collect::<Vec<_>>().join("  ·  ")
+            };
+            let has_ev = !ctx.sync.lan_last_event.trim().is_empty();
+            let h = if has_ev { 154.0 } else { 130.0 };
+            let card = col.take(h);
+            col.gap(4.0);
+            ui.card(card);
+            ui.text("Waiting on Wi-Fi — enter this on your phone:", &TextStyle::ui(12.5).semibold(), card.x + 16.0, card.y + 14.0, c.accent_text);
+            ui.text(&addrs, &TextStyle::ui(15.0).semibold(), card.x + 16.0, card.y + 36.0, c.text);
+            ui.text(&format!("PIN: {spaced_pin}"), &TextStyle::ui(20.0).semibold(), card.x + 16.0, card.y + 60.0, c.accent_text);
+            if has_ev {
+                ui.text_opts(&ctx.sync.lan_last_event, &TextStyle::ui(12.5).semibold(), TextOpts::ellipsize(card.w - 32.0), card.x + 16.0, card.y + 88.0, c.success);
+            }
+            let by = card.bottom() - 46.0;
+            let cw = ui.button_width("Copy address & PIN", None).max(160.0);
+            if ui.button_ex(id("sync-lan-copy"), Rect::new(card.x + 16.0, by, cw, 32.0), "Copy address & PIN", None, ButtonKind::Secondary, true) {
+                out.push(SettingsAction::CopyText(share_token));
+            }
+            let sw = ui.button_width("Stop", None).max(88.0);
+            if ui.button_ex(id("sync-lan-stop"), Rect::new(card.x + 24.0 + cw, by, sw, 32.0), "Stop", None, ButtonKind::Danger, true) {
+                out.push(SettingsAction::SyncLanStop);
+            }
+            // Keep polling while Wi-Fi sync host is running so lan_last_event refreshes promptly.
+            ui.wake_after(700);
+        }
+
+        let peer_card = col.take(150.0);
+        col.gap(4.0);
+        ui.card(peer_card);
+        ui.text("Connect to another device", &TextStyle::ui(14.5).semibold(), peer_card.x + 16.0, peer_card.y + 14.0, c.text);
+        let addr_r = Rect::new(peer_card.x + 16.0, peer_card.y + 42.0, peer_card.w - 32.0, 34.0);
+        let r_addr = ui.text_input(id("sync-peer-addr"), addr_r, &mut self.sync.peer_addr, "Address (e.g. 192.168.1.42:47391 or ip:port/pin)", false);
+        let pin_r = Rect::new(peer_card.x + 16.0, peer_card.y + 86.0, (peer_card.w - 220.0).max(160.0), 34.0);
+        let r_pin = ui.text_input(id("sync-peer-pin"), pin_r, &mut self.sync.peer_pin, "6-digit PIN (if not in address)", false);
+        let cw = (peer_card.right() - 16.0 - (pin_r.right() + 10.0)).max(140.0);
+        let busy = self.sync.busy.is_some();
+        if ui.button_ex(id("sync-lan-connect"), Rect::new(pin_r.right() + 10.0, peer_card.y + 86.0, cw, 34.0), "Connect & Sync", Some(icons::SYNC), ButtonKind::Tonal, !busy)
+            || r_addr.submitted
+            || r_pin.submitted
+        {
+            out.push(SettingsAction::SyncLanConnect {
+                addr: self.sync.peer_addr.clone(),
+                pin: self.sync.peer_pin.clone(),
+            });
+        }
+
+        // ---- Nearby & paired Wi-Fi devices ----
+        let busy = self.sync.busy.is_some();
+        let scan_label = if self.sync.discovering { "Scanning…" } else { "Scan Wi-Fi" };
+        let hdr_r = Self::row(
+            ui,
+            col,
+            "Nearby & paired Wi-Fi devices",
+            "Paired devices remember their encrypted key so you can sync in 1 click without re-entering an IP or PIN.",
+            132.0,
+            32.0,
+        );
+        if ui.button_ex(id("sync-lan-scan"), hdr_r, scan_label, Some(icons::SYNC), ButtonKind::Secondary, !self.sync.discovering) {
+            self.sync.discovering = true;
+            out.push(SettingsAction::SyncLanDiscover);
+        }
+
+        // Combine online discovered peers + offline paired peers.
+        let mut shown_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (idx, p) in self.sync.discovered.clone().into_iter().enumerate() {
+            shown_ids.insert(p.device_id.clone());
+            let sub = if p.is_paired {
+                format!("Paired · Online at {}", p.addr)
+            } else {
+                format!("Online at {} · Enter PIN above to pair", p.addr)
+            };
+            let card = col.take(58.0);
+            col.gap(4.0);
+            ui.card(card);
+            let title_w = (card.w - 230.0).max(120.0);
+            ui.text_opts(&p.device_name, &TextStyle::ui(14.0).semibold(), TextOpts::ellipsize(title_w), card.x + 16.0, card.y + 10.0, c.text);
+            ui.text_opts(&sub, &TextStyle::ui(12.0), TextOpts::ellipsize(title_w), card.x + 16.0, card.y + 30.0, if p.is_paired { c.success } else { c.muted });
+            if p.is_paired {
+                let fw = ui.button_width("Forget", None).max(74.0);
+                let sw = ui.button_width("Sync now", Some(icons::SYNC)).max(110.0);
+                let fr = Rect::new(card.right() - 14.0 - fw, card.y + 13.0, fw, 32.0);
+                let sr = Rect::new(fr.x - 8.0 - sw, card.y + 13.0, sw, 32.0);
+                if ui.button_ex(id(&format!("sync-peer-go-{idx}")), sr, "Sync now", Some(icons::SYNC), ButtonKind::Primary, !busy) {
+                    out.push(SettingsAction::SyncLanSyncPeer {
+                        device_id: p.device_id.clone(),
+                        addr: p.addr.clone(),
+                    });
+                }
+                if ui.button_ex(id(&format!("sync-peer-forget-{idx}")), fr, "Forget", None, ButtonKind::Secondary, !busy) {
+                    out.push(SettingsAction::SyncLanUnpairPeer(p.device_id.clone()));
+                }
+            } else {
+                let uw = ui.button_width("Use address", None).max(112.0);
+                let ur = Rect::new(card.right() - 14.0 - uw, card.y + 13.0, uw, 32.0);
+                if ui.button_ex(id(&format!("sync-peer-use-{idx}")), ur, "Use address", None, ButtonKind::Tonal, !busy) {
+                    self.sync.peer_addr = p.addr.clone();
+                }
+            }
+        }
+        let offline_paired: Vec<_> = ctx
+            .config
+            .sync
+            .paired_peers
+            .iter()
+            .filter(|p| !shown_ids.contains(&p.device_id))
+            .cloned()
+            .collect();
+        for (idx, p) in offline_paired.into_iter().enumerate() {
+            let when = p
+                .last_synced
+                .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "never".into());
+            let sub = if p.last_addr.is_empty() {
+                format!("Paired · Last synced {when}")
+            } else {
+                format!("Paired · Last at {} · Synced {when}", p.last_addr)
+            };
+            let card = col.take(58.0);
+            col.gap(4.0);
+            ui.card(card);
+            let title_w = (card.w - 230.0).max(120.0);
+            ui.text_opts(&p.device_name, &TextStyle::ui(14.0).semibold(), TextOpts::ellipsize(title_w), card.x + 16.0, card.y + 10.0, c.text);
+            ui.text_opts(&sub, &TextStyle::ui(12.0), TextOpts::ellipsize(title_w), card.x + 16.0, card.y + 30.0, c.muted);
+            let fw = ui.button_width("Forget", None).max(74.0);
+            let fr = Rect::new(card.right() - 14.0 - fw, card.y + 13.0, fw, 32.0);
+            if !p.last_addr.is_empty() {
+                let sw = ui.button_width("Sync now", Some(icons::SYNC)).max(110.0);
+                let sr = Rect::new(fr.x - 8.0 - sw, card.y + 13.0, sw, 32.0);
+                if ui.button_ex(id(&format!("sync-off-go-{idx}")), sr, "Sync now", Some(icons::SYNC), ButtonKind::Secondary, !busy) {
+                    out.push(SettingsAction::SyncLanSyncPeer {
+                        device_id: p.device_id.clone(),
+                        addr: p.last_addr.clone(),
+                    });
+                }
+            }
+            if ui.button_ex(id(&format!("sync-off-forget-{idx}")), fr, "Forget", None, ButtonKind::Secondary, !busy) {
+                out.push(SettingsAction::SyncLanUnpairPeer(p.device_id.clone()));
+            }
+        }
+
+        // ---- 3. WebDAV Cloud Sync ----
+        Self::section(ui, col, "WebDAV cloud sync");
+        let dav_card = col.take(242.0);
+        col.gap(4.0);
+        ui.card(dav_card);
+        ui.text("Nextcloud, OwnCloud, Koofr, Synology, or any WebDAV folder (stores flax-sync.json.gz).", &TextStyle::ui(12.5), dav_card.x + 16.0, dav_card.y + 14.0, c.muted);
+        let iw = dav_card.w - 32.0;
+        ui.text_input(id("sync-dav-url"), Rect::new(dav_card.x + 16.0, dav_card.y + 40.0, iw, 34.0), &mut self.sync.webdav_url, "https://cloud.example.com/remote.php/dav/files/you/Flax", false);
+        let half = (iw - 10.0) / 2.0;
+        ui.text_input(id("sync-dav-user"), Rect::new(dav_card.x + 16.0, dav_card.y + 82.0, half, 34.0), &mut self.sync.webdav_user, "Username", false);
+        let pass_hint = if ctx.config.sync.webdav_pass.is_empty() { "Password or app password" } else { "Password saved (leave blank to keep)" };
+        ui.text_input(id("sync-dav-pass"), Rect::new(dav_card.x + 16.0 + half + 10.0, dav_card.y + 82.0, half, 34.0), &mut self.sync.webdav_pass, pass_hint, true);
+
+        let mut auto_dav = ctx.config.sync.webdav_auto_sync;
+        ui.text("Auto-sync at launch & when closing", &TextStyle::ui(14.0), dav_card.x + 16.0, dav_card.y + 132.0, c.text);
+        if ui.toggle(id("sync-dav-auto"), dav_card.right() - 56.0, dav_card.y + 130.0, &mut auto_dav) {
+            ctx.config.sync.webdav_auto_sync = auto_dav;
+            out.push(SettingsAction::ConfigChanged);
+        }
+
+        let by = dav_card.bottom() - 48.0;
+        let sw_dav = ui.button_width("Save settings", None).max(120.0);
+        let nw_dav = ui.button_width("Save & Sync Now", Some(icons::SYNC)).max(168.0);
+        let emit_save = |s: &SyncState, cfg: &AppConfig| SettingsAction::SyncSaveConfig {
+            device_name: s.device_name.clone(),
+            include_settings: cfg.sync.include_settings,
+            include_books_lan: cfg.sync.include_books_lan,
+            webdav_url: s.webdav_url.clone(),
+            webdav_user: s.webdav_user.clone(),
+            webdav_pass: (!s.webdav_pass.is_empty()).then(|| s.webdav_pass.clone()),
+            webdav_auto_sync: auto_dav,
+        };
+        if ui.button_ex(id("sync-dav-save"), Rect::new(dav_card.x + 16.0, by, sw_dav, 34.0), "Save settings", None, ButtonKind::Secondary, true) {
+            out.push(emit_save(&self.sync, ctx.config));
+        }
+        if ui.button_ex(id("sync-dav-now"), Rect::new(dav_card.x + 24.0 + sw_dav, by, nw_dav, 34.0), "Save & Sync Now", Some(icons::SYNC), ButtonKind::Primary, !busy) {
+            out.push(emit_save(&self.sync, ctx.config));
+            out.push(SettingsAction::SyncWebDavNow);
+        }
+
+        // ---- 4. Sync file (.flaxsync) ----
+        Self::section(ui, col, "Sync file (.flaxsync)");
+        let r = Self::row(ui, col, "Export sync snapshot", "Save a portable .flaxsync file for Syncthing, Drive, or USB transfer.", 140.0, 32.0);
+        if ui.button_ex(id("sync-export"), r, "Export…", Some(icons::IMPORT), ButtonKind::Secondary, true) {
+            out.push(SettingsAction::SyncExportFile);
+        }
+        let r = Self::row(ui, col, "Import sync snapshot", "Merge a .flaxsync file from another device into this PC.", 140.0, 32.0);
+        if ui.button_ex(id("sync-import"), r, "Import…", Some(icons::OPEN_FILE), ButtonKind::Secondary, true) {
+            out.push(SettingsAction::SyncImportFile);
+        }
     }
 
     fn about_tab(&mut self, ui: &mut Ui, col: &mut Col, out: &mut Vec<SettingsAction>) {

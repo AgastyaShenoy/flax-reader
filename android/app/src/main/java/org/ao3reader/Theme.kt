@@ -1,5 +1,6 @@
 package org.ao3reader
 
+import android.content.Context
 import android.graphics.Typeface
 import org.json.JSONObject
 
@@ -41,6 +42,7 @@ class Pal(j: JSONObject) {
 
 /** App settings (the core's config.json) and the active theme. */
 object Settings {
+    var appContext: Context? = null
     lateinit var themes: List<Pal>
     lateinit var config: JSONObject
     /** The phone is in dark mode (for "Match system"). */
@@ -67,7 +69,8 @@ object Settings {
 
     /** The interface typeface, bold or regular. */
     fun face(bold: Boolean = false): Typeface {
-        val base = uiFamily?.let { Typeface.create(it, Typeface.NORMAL) } ?: Typeface.DEFAULT
+        val custom = appContext?.let { FontManager.resolveUiFont(it, uiFamily) }
+        val base = custom ?: uiFamily?.let { Typeface.create(it, Typeface.NORMAL) } ?: Typeface.DEFAULT
         return Typeface.create(base, if (bold) Typeface.BOLD else Typeface.NORMAL)
     }
 

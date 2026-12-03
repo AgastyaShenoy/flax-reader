@@ -4,8 +4,9 @@
 //! covers every feed. Written from AO3's public markup; AO3 was down for maintenance while
 //! this was built, so it is covered by fixtures rather than live pages.
 
-use crate::ao3::models::{Category, WorkMeta, WorkRating, WorkStats};
+use crate::ao3::models::{Category, SeriesInfo, WorkMeta, WorkRating, WorkStats};
 use crate::ao3::parser::Ao3Parser;
+use chrono::{Days, Utc};
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
@@ -96,15 +97,38 @@ pub struct SearchQuery {
     pub relationships: String,
     pub characters: String,
     pub tags: String,
+    /// Comma-separated tag names to exclude.
+    pub excluded_tags: String,
     pub rating: Option<WorkRating>,
+    /// Rating names/ids to exclude (e.g. "Explicit", "Mature").
+    pub excluded_ratings: Vec<String>,
+    /// Archive warning names to include.
+    pub warnings: Vec<String>,
+    /// Archive warning names to exclude.
+    pub excluded_warnings: Vec<String>,
     /// Any of these categories (F/F, F/M, Gen, M/M, Multi, Other).
     pub categories: Vec<String>,
+    /// Categories to exclude (F/F, F/M, Gen, M/M, Multi, Other).
+    pub excluded_categories: Vec<String>,
     /// Only complete works (`Only`) or only works in progress (`Exclude`).
     pub complete: Tri,
     pub crossovers: Tri,
     pub single_chapter: bool,
     pub words_min: Option<u32>,
     pub words_max: Option<u32>,
+    /// Relative AO3 date expression (e.g. "< 1 week ago", "< 1 month ago").
+    pub revised_at: String,
+    /// Inclusive YYYY-MM-DD bounds.
+    pub date_from: String,
+    pub date_to: String,
+    pub kudos_min: Option<u32>,
+    pub kudos_max: Option<u32>,
+    pub hits_min: Option<u32>,
+    pub hits_max: Option<u32>,
+    pub bookmarks_min: Option<u32>,
+    pub bookmarks_max: Option<u32>,
+    pub comments_min: Option<u32>,
+    pub comments_max: Option<u32>,
     /// AO3 language code such as "en"; empty for any.
     pub language: String,
     pub sort: SortBy,
@@ -119,6 +143,46 @@ fn rating_id(r: WorkRating) -> &'static str {
         WorkRating::Teen => "11",
         WorkRating::Mature => "12",
         WorkRating::Explicit => "13",
+    }
+}
+
+fn canonical_rating_name(r: &str) -> &str {
+    match r.trim() {
+        "General" | "G" | "General Audiences" => "General Audiences",
+        "Teen" | "T" | "Teen And Up Audiences" => "Teen And Up Audiences",
+        "Mature" | "M" => "Mature",
+        "Explicit" | "E" => "Explicit",
+        "NotRated" | "NR" | "Not Rated" => "Not Rated",
+        other => other,
+    }
+}
+
+fn warning_id(w: &str) -> Option<&'static str> {
+    Some(match w.trim() {
+        "Choose Not To Use Archive Warnings" | "Creator Chose Not To Use Archive Warnings" => "14",
+        "No Archive Warnings Apply" => "16",
+        "Graphic Depictions Of Violence" => "17",
+        "Major Character Death" => "18",
+        "Rape/Non-Con" => "19",
+        "Underage Sex" | "Underage" => "20",
+        _ => return None,
+    })
+}
+
+fn canonical_warning_name(w: &str) -> &str {
+    match w.trim() {
+        "Creator Chose Not To Use Archive Warnings" => "Choose Not To Use Archive Warnings",
+        "Underage" => "Underage Sex",
+        other => other,
+    }
+}
+
+fn range_str(min: Option<u32>, max: Option<u32>) -> String {
+    match (min, max) {
+        (Some(a), Some(b)) => format!("{a}-{b}"),
+        (Some(a), None) => format!(">{a}"),
+        (None, Some(b)) => format!("<{b}"),
+        (None, None) => String::new(),
     }
 }
 
@@ -169,13 +233,29 @@ impl SearchQuery {
             && blank(&self.relationships)
             && blank(&self.characters)
             && blank(&self.tags)
+            && blank(&self.excluded_tags)
             && self.rating.is_none()
+            && self.excluded_ratings.is_empty()
+            && self.warnings.is_empty()
+            && self.excluded_warnings.is_empty()
             && self.categories.is_empty()
+            && self.excluded_categories.is_empty()
             && self.complete == Tri::Any
             && self.crossovers == Tri::Any
             && !self.single_chapter
             && self.words_min.is_none()
             && self.words_max.is_none()
+            && blank(&self.revised_at)
+            && blank(&self.date_from)
+            && blank(&self.date_to)
+            && self.kudos_min.is_none()
+            && self.kudos_max.is_none()
+            && self.hits_min.is_none()
+            && self.hits_max.is_none()
+            && self.bookmarks_min.is_none()
+            && self.bookmarks_max.is_none()
+            && self.comments_min.is_none()
+            && self.comments_max.is_none()
             && blank(&self.language)
     }
 
@@ -208,20 +288,67 @@ impl SearchQuery {
             },
         );
         field("single_chapter", if self.single_chapter { "1" } else { "0" });
-        let words = match (self.words_min, self.words_max) {
-            (Some(a), Some(b)) => format!("{a}-{b}"),
-            (Some(a), None) => format!(">{a}"),
-            (None, Some(b)) => format!("<{b}"),
-            (None, None) => String::new(),
-        };
-        field("word_count", &words);
+        field("word_count", &range_str(self.words_min, self.words_max));
+        if !self.revised_at.trim().is_empty() {
+            field("revised_at", &self.revised_at);
+        }
+        if !self.date_from.trim().is_empty() {
+            field("date_from", &self.date_from);
+        }
+        if !self.date_to.trim().is_empty() {
+            field("date_to", &self.date_to);
+        }
+        for (k, min, max) in [
+            ("kudos_count", self.kudos_min, self.kudos_max),
+            ("hits", self.hits_min, self.hits_max),
+            ("bookmarks_count", self.bookmarks_min, self.bookmarks_max),
+            ("comments_count", self.comments_min, self.comments_max),
+        ] {
+            let r = range_str(min, max);
+            if !r.is_empty() {
+                field(k, &r);
+            }
+        }
         field("language_id", &self.language);
         field("sort_column", self.sort.column());
         field("sort_direction", if self.ascending { "asc" } else { "desc" });
+        for w in &self.warnings {
+            if let Some(id) = warning_id(w) {
+                p.push(("work_search[archive_warning_ids][]".into(), id.into()));
+            }
+        }
         for c in &self.categories {
             if let Some(id) = category_id(c) {
                 p.push(("work_search[category_ids][]".into(), id.into()));
             }
+        }
+        let mut excluded: Vec<String> = self
+            .excluded_tags
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        for w in &self.excluded_warnings {
+            let c = canonical_warning_name(w);
+            if !c.is_empty() {
+                excluded.push(c.to_string());
+            }
+        }
+        for r in &self.excluded_ratings {
+            let c = canonical_rating_name(r);
+            if !c.is_empty() {
+                excluded.push(c.to_string());
+            }
+        }
+        for c in &self.excluded_categories {
+            let t = c.trim();
+            if !t.is_empty() {
+                excluded.push(t.to_string());
+            }
+        }
+        if !excluded.is_empty() {
+            p.push(("work_search[excluded_tag_names]".into(), excluded.join(", ")));
         }
         p.push(("commit".into(), "Search".into()));
         if page > 1 {
@@ -334,6 +461,241 @@ impl Feed {
             base
         }
     }
+
+    /// Filtered & sorted AO3 feed URL (sidebar Sort & Filter params) when filters/sort are active.
+    pub fn filtered_url(&self, filter: &FeedFilter, page: u32) -> String {
+        if !self.kind.is_ao3() || !filter.has_server_filters() {
+            return self.url(page);
+        }
+        let mut params: Vec<(String, String)> = vec![("commit".into(), "Sort and Filter".into())];
+        let base = match self.kind {
+            FeedKind::Tag => {
+                params.push(("tag_id".into(), tag_param(&self.name)));
+                format!("{AO3}/works")
+            }
+            FeedKind::Author => match self.name.split_once('/') {
+                Some((user, pseud)) => {
+                    params.push(("user_id".into(), user.trim().to_string()));
+                    params.push(("pseud_id".into(), pseud.trim().to_string()));
+                    format!("{AO3}/works")
+                }
+                None => {
+                    params.push(("user_id".into(), self.name.trim().to_string()));
+                    format!("{AO3}/works")
+                }
+            },
+            FeedKind::Collection => format!("{AO3}/collections/{}/works", encode_path(&self.name)),
+            FeedKind::Story | FeedKind::Shelf => unreachable!(),
+        };
+
+        let sort_col = match filter.sort {
+            SortBy::BestMatch | SortBy::Updated => "revised_at",
+            other => other.column(),
+        };
+        params.push(("work_search[sort_column]".into(), sort_col.into()));
+        match filter.complete {
+            Tri::Any => {}
+            Tri::Only => params.push(("work_search[complete]".into(), "T".into())),
+            Tri::Exclude => params.push(("work_search[complete]".into(), "F".into())),
+        }
+        if let Some(r) = filter.rating {
+            params.push(("include_work_search[rating_ids][]".into(), rating_id(r).into()));
+        }
+        if let Some(df) = timeframe_date_from(&filter.timeframe) {
+            params.push(("work_search[date_from]".into(), df));
+        }
+        if let Some(w) = filter.words_min {
+            params.push(("work_search[words_from]".into(), w.to_string()));
+        }
+        if let Some(w) = filter.words_max {
+            params.push(("work_search[words_to]".into(), w.to_string()));
+        }
+        if let Some(k) = filter.kudos_min {
+            params.push(("work_search[query]".into(), format!("kudos_count:>{k}")));
+        }
+        if !filter.include_tags.trim().is_empty() {
+            params.push(("work_search[other_tag_names]".into(), filter.include_tags.trim().to_string()));
+        }
+        if !filter.exclude_tags.trim().is_empty() {
+            params.push(("work_search[excluded_tag_names]".into(), filter.exclude_tags.trim().to_string()));
+        }
+        if !filter.language.trim().is_empty() {
+            params.push(("work_search[language_id]".into(), filter.language.trim().to_string()));
+        }
+        if page > 1 {
+            params.push(("page".into(), page.to_string()));
+        }
+        let qs: Vec<String> = params
+            .iter()
+            .map(|(k, v)| {
+                let ev = if k == "tag_id" { encode(v).replace("%2A", "*") } else { encode(v) };
+                format!("{}={ev}", encode(k))
+            })
+            .collect();
+        format!("{base}?{}", qs.join("&"))
+    }
+}
+
+/// Tag name escaped for AO3 query params (`/` -> `*s*`, etc.).
+fn tag_param(tag: &str) -> String {
+    tag.trim()
+        .replace('/', "*s*")
+        .replace('&', "*a*")
+        .replace('.', "*d*")
+        .replace('?', "*q*")
+        .replace('#', "*h*")
+}
+
+fn timeframe_date_from(tf: &str) -> Option<String> {
+    let days = match tf.trim() {
+        "7d" => 7,
+        "30d" => 30,
+        "6m" => 180,
+        "1y" => 365,
+        _ => return None,
+    };
+    Utc::now()
+        .date_naive()
+        .checked_sub_days(Days::new(days))
+        .map(|d| d.format("%Y-%m-%d").to_string())
+}
+
+/// Sort and filter options when browsing a followed AO3 feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeedFilter {
+    pub sort: SortBy,
+    pub complete: Tri,
+    pub rating: Option<WorkRating>,
+    /// "", "7d", "30d", "6m", "1y"
+    pub timeframe: String,
+    pub words_min: Option<u32>,
+    pub words_max: Option<u32>,
+    pub kudos_min: Option<u32>,
+    pub include_tags: String,
+    pub exclude_tags: String,
+    pub language: String,
+    pub unread_only: bool,
+}
+
+impl Default for FeedFilter {
+    fn default() -> Self {
+        Self {
+            sort: SortBy::Updated,
+            complete: Tri::Any,
+            rating: None,
+            timeframe: String::new(),
+            words_min: None,
+            words_max: None,
+            kudos_min: None,
+            include_tags: String::new(),
+            exclude_tags: String::new(),
+            language: String::new(),
+            unread_only: false,
+        }
+    }
+}
+
+impl FeedFilter {
+    pub fn has_server_filters(&self) -> bool {
+        !matches!(self.sort, SortBy::BestMatch | SortBy::Updated)
+            || self.complete != Tri::Any
+            || self.rating.is_some()
+            || !self.timeframe.trim().is_empty()
+            || self.words_min.is_some()
+            || self.words_max.is_some()
+            || self.kudos_min.is_some()
+            || !self.include_tags.trim().is_empty()
+            || !self.exclude_tags.trim().is_empty()
+            || !self.language.trim().is_empty()
+    }
+}
+
+/// Applies `filter` locally (used for combined "All feeds" timelines and extra safeguards).
+pub fn apply_local_feed_filter(works: Vec<Blurb>, filter: &FeedFilter) -> Vec<Blurb> {
+    let lang = filter.language.trim().to_lowercase();
+    let inc: Vec<String> = filter
+        .include_tags
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let exc: Vec<String> = filter
+        .exclude_tags
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut out: Vec<Blurb> = works
+        .into_iter()
+        .filter(|b| {
+            let m = &b.meta;
+            match filter.complete {
+                Tri::Only if !m.is_complete => return false,
+                Tri::Exclude if m.is_complete => return false,
+                _ => {}
+            }
+            if let Some(r) = filter.rating {
+                if m.rating != r {
+                    return false;
+                }
+            }
+            if let Some(wmin) = filter.words_min {
+                if (m.stats.words as u64) < wmin as u64 {
+                    return false;
+                }
+            }
+            if let Some(wmax) = filter.words_max {
+                if (m.stats.words as u64) > wmax as u64 {
+                    return false;
+                }
+            }
+            if let Some(kmin) = filter.kudos_min {
+                if m.stats.kudos < kmin as u64 {
+                    return false;
+                }
+            }
+            if !lang.is_empty() && !m.language.to_lowercase().contains(&lang) {
+                return false;
+            }
+            if !inc.is_empty() || !exc.is_empty() {
+                let bag: Vec<String> = m
+                    .fandoms
+                    .iter()
+                    .chain(m.relationships.iter())
+                    .chain(m.characters.iter())
+                    .chain(m.warnings.iter())
+                    .chain(m.freeform_tags.iter())
+                    .map(|t| t.to_lowercase())
+                    .collect();
+                if !inc.iter().all(|want| bag.iter().any(|t| t.contains(want))) {
+                    return false;
+                }
+                if exc.iter().any(|ban| bag.iter().any(|t| t.contains(ban))) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    match filter.sort {
+        SortBy::Kudos => out.sort_by(|a, b| b.meta.stats.kudos.cmp(&a.meta.stats.kudos)),
+        SortBy::Hits => out.sort_by(|a, b| b.meta.stats.hits.cmp(&a.meta.stats.hits)),
+        SortBy::Bookmarks => out.sort_by(|a, b| b.meta.stats.bookmarks.cmp(&a.meta.stats.bookmarks)),
+        SortBy::Comments => out.sort_by(|a, b| b.meta.stats.comments.cmp(&a.meta.stats.comments)),
+        SortBy::Words => out.sort_by(|a, b| b.meta.stats.words.cmp(&a.meta.stats.words)),
+        SortBy::Posted => out.sort_by(|a, b| b.meta.stats.published_date.cmp(&a.meta.stats.published_date)),
+        SortBy::Title => out.sort_by(|a, b| a.meta.title.to_lowercase().cmp(&b.meta.title.to_lowercase())),
+        SortBy::Author => out.sort_by(|a, b| {
+            let aa = a.meta.authors.first().map(|s| s.to_lowercase()).unwrap_or_default();
+            let ba = b.meta.authors.first().map(|s| s.to_lowercase()).unwrap_or_default();
+            aa.cmp(&ba)
+        }),
+        SortBy::Updated | SortBy::BestMatch => {}
+    }
+    out
 }
 
 fn percent_decode(s: &str) -> String {
@@ -444,6 +806,36 @@ fn parse_blurb(li: ElementRef) -> Option<Blurb> {
     m.characters = tags("characters");
     m.freeform_tags = tags("freeforms");
 
+    let part_num_re = Regex::new(r"Part\s+(\d+)").expect("regex");
+    for s_li in li.select(&sel("ul.series li")) {
+        if let Some(a) = s_li.select(&sel("a[href*='/series/']")).next() {
+            let sid = a
+                .value()
+                .attr("href")
+                .and_then(|h| h.split("/series/").nth(1))
+                .and_then(|s| s.split(['/', '?', '#']).next())
+                .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                .map(str::to_string);
+            let name = text(a);
+            let full = text(s_li);
+            let part = s_li
+                .select(&sel("strong"))
+                .next()
+                .and_then(|st| text(st).trim().parse::<u32>().ok())
+                .or_else(|| part_num_re.captures(&full).and_then(|c| c.get(1)).and_then(|x| x.as_str().parse().ok()))
+                .unwrap_or(1);
+            if !name.is_empty() || sid.is_some() {
+                m.series.push(SeriesInfo {
+                    id: sid,
+                    name,
+                    part,
+                    previous_work_id: None,
+                    next_work_id: None,
+                });
+            }
+        }
+    }
+
     if let Some(s) = li.select(&sel("blockquote.summary")).next() {
         m.summary_text = Ao3Parser::extract_paragraphs(s).join("\n\n");
         if m.summary_text.is_empty() {
@@ -461,7 +853,11 @@ fn parse_blurb(li: ElementRef) -> Option<Blurb> {
     m.stats = WorkStats {
         words: number(&dd("words")) as usize,
         chapters_published: number(published).max(1) as u32,
-        chapters_total: total.trim().parse().ok(),
+        chapters_total: if total.trim() == "?" || !total.chars().any(|c| c.is_ascii_digit()) {
+            None
+        } else {
+            Some(number(total) as u32)
+        },
         comments: number(&dd("comments")),
         kudos: number(&dd("kudos")),
         bookmarks: number(&dd("bookmarks")),
@@ -486,7 +882,7 @@ pub fn parse_listing(html: &str, page: u32) -> Listing {
     let doc = Html::parse_document(html);
     // Bookmark lists show the same blurbs on `li.bookmark` (their id is the bookmark's).
     let works: Vec<Blurb> = doc.select(&sel("li.work.blurb, li.bookmark.blurb")).filter_map(parse_blurb).collect();
-    let count = Regex::new(r"(?i)of\s+([\d,]+)\s+works?\b|([\d,]+)\s+works?\s+found").expect("regex");
+    let count = Regex::new(r"(?i)of\s+([\d,]+)\s+(?:works?|bookmarks?)\b|([\d,]+)\s+(?:works?\s+)?found\b").expect("regex");
     let total = doc.select(&sel("h2.heading, h3.heading")).find_map(|h| {
         let t = text(h);
         count.captures(&t).and_then(|c| c.get(1).or_else(|| c.get(2))).map(|m| number(m.as_str()))
@@ -494,6 +890,116 @@ pub fn parse_listing(html: &str, page: u32) -> Listing {
     let total = total.or_else(|| if works.is_empty() { Some(0) } else { None });
     let has_next = doc.select(&sel("ol.pagination li.next a[href]")).next().is_some();
     Listing { works, total, page: page.max(1), has_next }
+}
+
+/// Full AO3 series page (`/series/:id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SeriesPage {
+    pub id: String,
+    pub title: String,
+    pub creators: Vec<String>,
+    pub description: String,
+    pub notes: String,
+    pub words: usize,
+    pub work_count: usize,
+    pub is_complete: bool,
+    pub bookmarks: u64,
+    pub listing: Listing,
+}
+
+/// Parses an AO3 `/series/:id` page into metadata + ordered work blurbs.
+pub fn parse_series_page(html: &str, series_id: &str, page: u32) -> SeriesPage {
+    let doc = Html::parse_document(html);
+    let listing = parse_listing(html, page);
+    let title = doc
+        .select(&sel("h2.heading"))
+        .next()
+        .map(text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Series #{series_id}"));
+    let creators: Vec<String> = doc
+        .select(&sel("dl.series.meta a[rel='author']"))
+        .map(text)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut description = String::new();
+    let mut notes = String::new();
+    let mut is_complete = false;
+    let mut words = 0usize;
+    let mut work_count = 0usize;
+    let mut bookmarks = 0u64;
+
+    let dt_sel = sel("dl.series.meta dt, dl.stats dt");
+    for dt in doc.select(&dt_sel) {
+        let label = text(dt).to_lowercase();
+        let mut sib = dt.next_sibling();
+        let mut dd = None;
+        while let Some(node) = sib {
+            if let Some(el) = ElementRef::wrap(node) {
+                if el.value().name() == "dd" {
+                    dd = Some(el);
+                    break;
+                }
+            }
+            sib = node.next_sibling();
+        }
+        let Some(dd) = dd else { continue };
+        if label.starts_with("description") {
+            let target = dd.select(&sel("blockquote.userstuff")).next().unwrap_or(dd);
+            let p = Ao3Parser::extract_paragraphs(target).join("\n\n");
+            description = if p.is_empty() { text(target) } else { p };
+        } else if label.starts_with("notes") {
+            let target = dd.select(&sel("blockquote.userstuff")).next().unwrap_or(dd);
+            let p = Ao3Parser::extract_paragraphs(target).join("\n\n");
+            notes = if p.is_empty() { text(target) } else { p };
+        } else if label.starts_with("complete") {
+            is_complete = text(dd).eq_ignore_ascii_case("yes");
+        } else if label.starts_with("words") {
+            words = number(&text(dd)) as usize;
+        } else if label.starts_with("works") {
+            work_count = number(&text(dd)) as usize;
+        } else if label.starts_with("bookmarks") {
+            bookmarks = number(&text(dd));
+        }
+    }
+
+    if words == 0 {
+        if let Some(w) = doc.select(&sel("dl.stats dd.words")).next() {
+            words = number(&text(w)) as usize;
+        }
+    }
+    if work_count == 0 {
+        if let Some(w) = doc.select(&sel("dl.stats dd.works")).next() {
+            work_count = number(&text(w)) as usize;
+        }
+    }
+    if bookmarks == 0 {
+        if let Some(b) = doc.select(&sel("dl.stats dd.bookmarks")).next() {
+            bookmarks = number(&text(b));
+        }
+    }
+    if !is_complete {
+        if let Some(c) = doc.select(&sel("dl.stats dd.complete")).next() {
+            is_complete = text(c).eq_ignore_ascii_case("yes");
+        }
+    }
+    if work_count == 0 {
+        work_count = listing.total.unwrap_or(listing.works.len() as u64) as usize;
+    }
+
+    SeriesPage {
+        id: series_id.to_string(),
+        title,
+        creators,
+        description,
+        notes,
+        words,
+        work_count,
+        is_complete,
+        bookmarks,
+        listing,
+    }
 }
 
 #[cfg(test)]
@@ -641,5 +1147,125 @@ mod tests {
         assert_eq!(l.works[0].meta.id, "555");
         assert_eq!(l.works[0].meta.title, "Kept");
         assert!(l.has_next);
+    }
+
+    #[test]
+    fn expanded_search_filters_and_counts() {
+        let q: SearchQuery = serde_json::from_str(r#"{"query":"magic"}"#).unwrap();
+        assert_eq!(q.query, "magic");
+        assert!(!q.is_empty());
+
+        let q = SearchQuery {
+            warnings: vec!["No Archive Warnings Apply".into()],
+            excluded_warnings: vec!["Major Character Death".into()],
+            excluded_ratings: vec!["Explicit".into()],
+            excluded_tags: "Unhappy Ending, Angst".into(),
+            excluded_categories: vec!["Multi".into()],
+            revised_at: "< 1 month ago".into(),
+            kudos_min: Some(100),
+            hits_max: Some(50000),
+            ..Default::default()
+        };
+        assert!(!q.is_empty());
+        let u = q.url(1);
+        assert!(u.contains("work_search%5Barchive_warning_ids%5D%5B%5D=16"));
+        assert!(u.contains("work_search%5Bkudos_count%5D=%3E100"));
+        assert!(u.contains("work_search%5Bhits%5D=%3C50000"));
+        assert!(u.contains("work_search%5Brevised_at%5D=%3C+1+month+ago"));
+        assert!(u.contains("work_search%5Bexcluded_tag_names%5D=Unhappy+Ending%2C+Angst%2C+Major+Character+Death%2C+Explicit%2C+Multi"));
+
+        let found_heading = parse_listing(r#"<h3 class="heading">1,234 Found</h3><ol class="work index group"><li id="work_9" class="work blurb"><h4 class="heading"><a href="/works/9">A</a></h4><dl class="stats"><dd class="chapters">1/1,200</dd></dl></li></ol>"#, 1);
+        assert_eq!(found_heading.total, Some(1234));
+        assert_eq!(found_heading.works[0].meta.stats.chapters_total, Some(1200));
+
+        let bm_heading = parse_listing(r#"<h2 class="heading">1 - 20 of 55 Bookmarks</h2><ol class="bookmark index group"><li id="bookmark_1" class="bookmark blurb"><h4 class="heading"><a href="/works/1">B</a></h4></li></ol>"#, 1);
+        assert_eq!(bm_heading.total, Some(55));
+    }
+
+    #[test]
+    fn blurb_series_series_page_and_filtered_feed_urls() {
+        let html = r#"<html><body>
+          <h2 class="heading">Winter Anthology</h2>
+          <dl class="series meta group">
+            <dt>Creator:</dt><dd><a rel="author" href="/users/ana/pseuds/ana">ana</a></dd>
+            <dt>Description:</dt><dd><blockquote class="userstuff"><p>Cozy winter stories.</p></blockquote></dd>
+            <dt>Notes:</dt><dd><blockquote class="userstuff"><p>Standalone friendly.</p></blockquote></dd>
+            <dt>Stats:</dt><dd><dl class="stats">
+              <dt>Words:</dt><dd>15,400</dd>
+              <dt>Works:</dt><dd>2</dd>
+              <dt>Complete:</dt><dd>Yes</dd>
+              <dt>Bookmarks:</dt><dd>42</dd>
+            </dl></dd>
+          </dl>
+          <ul class="series work index group">
+            <li id="work_101" class="work blurb group">
+              <div class="header module"><h4 class="heading"><a href="/works/101">First Snow</a></h4></div>
+              <ul class="series"><li>Part <strong>1</strong> of <a href="/series/800334">Winter Anthology</a></li></ul>
+              <dl class="stats"><dd class="words">5,400</dd><dd class="chapters">1/1</dd></dl>
+            </li>
+          </ul>
+        </body></html>"#;
+        let sp = parse_series_page(html, "800334", 1);
+        assert_eq!(sp.title, "Winter Anthology");
+        assert_eq!(sp.creators, vec!["ana"]);
+        assert_eq!(sp.description, "Cozy winter stories.");
+        assert_eq!(sp.notes, "Standalone friendly.");
+        assert_eq!(sp.words, 15400);
+        assert_eq!(sp.work_count, 2);
+        assert!(sp.is_complete);
+        assert_eq!(sp.bookmarks, 42);
+        assert_eq!(sp.listing.works.len(), 1);
+        assert_eq!(sp.listing.works[0].meta.series.len(), 1);
+        assert_eq!(sp.listing.works[0].meta.series[0].id.as_deref(), Some("800334"));
+        assert_eq!(sp.listing.works[0].meta.series[0].part, 1);
+
+        let tag_feed = Feed::new(FeedKind::Tag, "Hermione Granger/Harry Potter");
+        let default_filter = FeedFilter::default();
+        assert_eq!(tag_feed.filtered_url(&default_filter, 1), tag_feed.url(1));
+
+        let hot_filter = FeedFilter {
+            sort: SortBy::Kudos,
+            complete: Tri::Only,
+            timeframe: "30d".into(),
+            rating: Some(WorkRating::Teen),
+            words_min: Some(5000),
+            kudos_min: Some(500),
+            ..Default::default()
+        };
+        let u_tag = tag_feed.filtered_url(&hot_filter, 2);
+        assert!(u_tag.starts_with("https://archiveofourown.org/works?"));
+        assert!(u_tag.contains("tag_id=Hermione+Granger*s*Harry+Potter"));
+        assert!(u_tag.contains("work_search%5Bsort_column%5D=kudos_count"));
+        assert!(u_tag.contains("work_search%5Bcomplete%5D=T"));
+        assert!(u_tag.contains("include_work_search%5Brating_ids%5D%5B%5D=11"));
+        assert!(u_tag.contains("work_search%5Bdate_from%5D="));
+        assert!(u_tag.contains("work_search%5Bwords_from%5D=5000"));
+        assert!(u_tag.contains("work_search%5Bquery%5D=kudos_count%3A%3E500"));
+        assert!(u_tag.ends_with("&page=2"));
+
+        let mut w1 = sp.listing.works[0].clone();
+        w1.meta.stats.kudos = 100;
+        w1.meta.is_complete = true;
+        let mut w2 = w1.clone();
+        w2.meta.id = "102".into();
+        w2.meta.stats.kudos = 900;
+        w2.meta.is_complete = true;
+        let sorted = apply_local_feed_filter(
+            vec![w1, w2],
+            &FeedFilter { sort: SortBy::Kudos, kudos_min: Some(500), complete: Tri::Only, ..Default::default() },
+        );
+        assert_eq!(sorted.len(), 1);
+        assert_eq!(sorted[0].meta.id, "102");
+
+        let author_feed = Feed::new(FeedKind::Author, "ana/Pen");
+        let u_auth = author_feed.filtered_url(&FeedFilter { sort: SortBy::Bookmarks, ..Default::default() }, 1);
+        assert!(u_auth.contains("user_id=ana"));
+        assert!(u_auth.contains("pseud_id=Pen"));
+        assert!(u_auth.contains("work_search%5Bsort_column%5D=bookmarks_count"));
+
+        let col_feed = Feed::new(FeedKind::Collection, "yuletide");
+        let u_col = col_feed.filtered_url(&FeedFilter { sort: SortBy::Hits, ..Default::default() }, 1);
+        assert!(u_col.starts_with("https://archiveofourown.org/collections/yuletide/works?"));
+        assert!(u_col.contains("work_search%5Bsort_column%5D=hits"));
     }
 }

@@ -96,6 +96,7 @@ pub struct ArchiveWarning {
 
 /// Series information
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SeriesInfo {
     pub id: Option<String>,
     pub name: String,
