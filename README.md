@@ -6,7 +6,7 @@
 
 **A tiny, fast e-reader for Windows and Android, with Archive of Our Own built in.**
 
-About 10 MB of memory · opens in a tenth of a second · a 6 MB download · no web engine
+About 10 MB of memory · opens in a tenth of a second · a 6.7 MB installer · no web engine
 
 Your EPUBs and PDFs · free classics · AO3 and the story forums · highlights, notes and a dictionary
 
@@ -15,7 +15,7 @@ Your EPUBs and PDFs · free classics · AO3 and the story forums · highlights, 
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android-4a68b0?style=flat-square)](https://github.com/AgastyaShenoy/flax-reader/releases/latest)
 [![Memory: about 10 MB](https://img.shields.io/badge/memory-~10%20MB-2ea44f?style=flat-square)](#-light-and-fast)
 [![Starts in 0.12 s](https://img.shields.io/badge/starts%20in-0.12%20s-2ea44f?style=flat-square)](#-light-and-fast)
-[![Download: 6.3 MB](https://img.shields.io/badge/download-6.3%20MB-2ea44f?style=flat-square)](#-light-and-fast)
+[![Download: 6.7 MB](https://img.shields.io/badge/download-6.7%20MB-2ea44f?style=flat-square)](#-light-and-fast)
 [![Core: Rust](https://img.shields.io/badge/core-Rust-b7410e?style=flat-square)](https://www.rust-lang.org/)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-2ea44f?style=flat-square)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-join%20us-5865F2?style=flat-square)](https://discord.gg/3xuJY8UXKu)
@@ -39,7 +39,7 @@ Speed and a small footprint aren't an afterthought: they're what Flax Reader is 
 
 | | 🪟 Windows | 🤖 Android |
 | :--- | :--- | :--- |
-| **Download** | Windows x64 installer (`…-windows-x64-setup.exe`) or single executable | Android APK (`…-android.apk`) with built-in update checker |
+| **Download** | **6.7 MB** Windows x64 installer (`…-windows-x64-setup.exe`) or portable zip | **12.8 MB** Android APK (`…-android.apk`) with built-in update checker |
 | **Memory in the library** | **8.6 MB** | 25 MB |
 | **Memory while reading** | **10.8 MB** (*Alice in Wonderland*), **13.1 MB** (*Moby-Dick*, 215,000 words) | 33 MB (a 120,000-word novel) |
 | **Start-up** | **0.12 s** to a usable window (0.47 s the first time after a restart) | 0.7–0.8 s cold start |
@@ -100,7 +100,7 @@ Dyslexia-friendly fonts, a reading ruler, bold word starts, read aloud, your own
 <td valign="top">
 
 ### 🪶 Light as a feather
-About 10 MB of memory while you read, a 6 MB download, and a window that opens in about a tenth of a second. No web engine.
+About 10 MB of memory while you read, a 6.7 MB installer download, and a window that opens in about a tenth of a second. No web engine.
 
 </td>
 <td valign="top">
